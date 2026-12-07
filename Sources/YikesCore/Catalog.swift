@@ -86,15 +86,20 @@ public struct Catalog {
         ].filter { fileExists($0.app) }
     }
 
-    func browserProtection(_ e: Enforcement) -> Protection {
+    /// Cookies, saved logins and wallet extension vaults in every profile.
+    func browserPaths(_ b: Browser) -> [PathSpec] {
+        var paths = b.files.map { PathSpec(b.dataDir + "/*/" + $0) }
+        // Crypto wallet extensions (MetaMask, Phantom, ...) store vaults here.
+        if !b.files.contains("cookies.sqlite") {
+            paths.append(PathSpec(b.dataDir + "/*/Local Extension Settings", prefix: true))
+        }
+        return paths
+    }
+
+    func browserProtection() -> Protection {
         let rules: [FileRule] = browsers().compactMap { b in
             guard let team = teamIDOfApp(b.app) else { return nil }
-            var paths = b.files.map { PathSpec(b.dataDir + "/*/" + $0) }
-            // Crypto wallet extensions (MetaMask, Phantom, ...) store vaults here.
-            if !b.files.contains("cookies.sqlite") {
-                paths.append(PathSpec(b.dataDir + "/*/Local Extension Settings", prefix: true))
-            }
-            return FileRule(paths: paths,
+            return FileRule(paths: browserPaths(b),
                             processes: [ProcessMatcher(label: b.name, teamID: team), Catalog.backup],
                             kind: .onlyAllowed, access: .readWrite)
         }
@@ -102,39 +107,68 @@ public struct Catalog {
         return Protection(
             id: "browsers", title: "Browser sessions & passwords",
             summary: names.isEmpty ? "No supported browser found" : "Only the browser itself can read cookies, saved logins and wallet extensions (\(names))",
-            enforcement: e, fileRules: rules)
+            fileRules: rules)
     }
 
-    func keychainProtection(_ e: Enforcement) -> Protection {
-        Protection(
-            id: "keychain", title: "Keychain files",
-            summary: "Shell tools can't copy login.keychain-db",
-            enforcement: e,
-            fileRules: [FileRule(paths: [PathSpec(h("Library/Keychains"), prefix: true)],
-                                 processes: Catalog.livingOffTheLand, kind: .denied, access: .readWrite)])
-    }
+    var keychainPaths: [PathSpec] { [PathSpec(h("Library/Keychains"), prefix: true)] }
 
-    func devSecretsProtection(_ e: Enforcement) -> Protection {
+    var devSecretPaths: [PathSpec] {
         let keys = ["id_rsa", "id_ecdsa", "id_ed25519", "id_dsa", "id_ecdsa_sk", "id_ed25519_sk"].map { PathSpec(h(".ssh/" + $0)) }
         let files = [".aws/credentials", ".kube/config", ".docker/config.json", ".netrc", ".git-credentials",
                      ".config/gh/hosts.yml", ".npmrc", ".pypirc", ".config/hub"].map { PathSpec(h($0)) }
         let dirs = [".aws/sso/cache", ".config/gcloud", ".azure"].map { PathSpec(h($0), prefix: true) }
-        return Protection(
-            id: "devSecrets", title: "SSH keys & cloud credentials",
-            summary: "Shell tools can't read SSH private keys, AWS/GCP/Azure/kube/docker/GitHub/npm credentials",
-            enforcement: e,
-            fileRules: [FileRule(paths: keys + files + dirs, processes: Catalog.livingOffTheLand, kind: .denied, access: .readWrite)])
+        return keys + files + dirs
     }
 
-    func walletsProtection(_ e: Enforcement) -> Protection {
+    /// npm's user config. pnpm and bun read it too.
+    var npmConfigPaths: [PathSpec] { [PathSpec(h(".npmrc"))] }
+
+    var walletPaths: [PathSpec] {
         let lib = "Library/Application Support/"
-        let dirs = [lib + "Exodus", lib + "atomic", lib + "Ledger Live", lib + "Electrum", ".electrum",
-                    lib + "Bitcoin/wallets", lib + "Guarda", lib + "Coinomi"].map { PathSpec(h($0), prefix: true) }
-        return Protection(
+        return [lib + "Exodus", lib + "atomic", lib + "Ledger Live", lib + "Electrum", ".electrum",
+                lib + "Bitcoin/wallets", lib + "Guarda", lib + "Coinomi"].map { PathSpec(h($0), prefix: true) }
+    }
+
+    func keychainProtection() -> Protection {
+        Protection(
+            id: "keychain", title: "Keychain files",
+            summary: "Shell tools can't copy login.keychain-db",
+            fileRules: [FileRule(paths: keychainPaths, processes: Catalog.livingOffTheLand, kind: .denied, access: .readWrite)])
+    }
+
+    func devSecretsProtection() -> Protection {
+        Protection(
+            id: "devSecrets", title: "SSH keys & cloud credentials",
+            summary: "Shell tools can't read SSH private keys, AWS/GCP/Azure/kube/docker/GitHub/npm credentials",
+            fileRules: [FileRule(paths: devSecretPaths, processes: Catalog.livingOffTheLand, kind: .denied, access: .readWrite)])
+    }
+
+    func walletsProtection() -> Protection {
+        Protection(
             id: "wallets", title: "Crypto wallets",
             summary: "Shell tools can't read desktop wallet data",
-            enforcement: e,
-            fileRules: [FileRule(paths: dirs, processes: Catalog.livingOffTheLand, kind: .denied, access: .readWrite)])
+            fileRules: [FileRule(paths: walletPaths, processes: Catalog.livingOffTheLand, kind: .denied, access: .readWrite)])
+    }
+
+    /// Package manager commands that publish packages or manage registry access.
+    static let publishCommands = ["publish", "unpublish", "deprecate", "dist-tag", "owner", "access", "token",
+                                  "adduser", "add-user", "login"]
+
+    /// Install scripts are the main npm supply-chain path. They run as node, sh or any binary, so
+    /// they're recognised by where they started, not by which program they are.
+    func packageScriptsProtection() -> Protection {
+        return Protection(
+            id: "packageScripts", title: "Package install scripts",
+            summary: "Scripts that npm, pnpm, yarn and bun run during install can't read credentials or publish packages",
+            fileRules: [
+                FileRule(paths: npmConfigPaths, processes: [], kind: .deniedToPackageScripts, access: .readWrite,
+                         quietForPackageManagers: true),
+                FileRule(paths: devSecretPaths.filter { !npmConfigPaths.contains($0) } + keychainPaths + walletPaths
+                             + browsers().flatMap(browserPaths),
+                         processes: [], kind: .deniedToPackageScripts, access: .readWrite),
+            ],
+            execRules: [ExecRule(packageScripts: .packageManagerCommand(Catalog.publishCommands),
+                                 message: "An install script tried to publish a package or change registry access")])
     }
 
     /// Dotfiles are also listed by their real path: Endpoint Security reports the resolved path.
@@ -151,60 +185,42 @@ public struct Catalog {
         return out.filter { seen.insert($0).inserted }.map { PathSpec($0) }
     }
 
-    func dotfilesProtection(_ e: Enforcement) -> Protection {
+    func dotfilesProtection() -> Protection {
         let files = [".zshenv", ".zprofile", ".zshrc", ".zlogin", ".zlogout", ".bashrc", ".bash_profile", ".profile",
                      ".config/fish/config.fish", ".gitconfig", ".config/git/config", ".ssh/config",
                      ".ssh/authorized_keys", ".ssh/rc", ".curlrc", ".config/pip/pip.conf"].map(h)
         return Protection(
             id: "dotfiles", title: "Shell & git config",
             summary: "Only your editors can change .zshrc, .zshenv, .gitconfig, ~/.ssh/config and similar",
-            enforcement: e,
             fileRules: [FileRule(paths: resolved(files), processes: editorMatchers(), kind: .onlyAllowed, access: .writeOnly)])
     }
 
-    func agentConfigProtection(_ e: Enforcement) -> Protection {
-        let files = [".cursor/mcp.json", ".claude/settings.json", ".codex/config.toml", ".gemini/settings.json",
-                     ".codeium/windsurf/mcp_config.json", ".vscode/mcp.json",
-                     "Library/Application Support/Claude/claude_desktop_config.json",
-                     "Library/Application Support/Code/User/mcp.json"].map(h)
-        var writers = editorMatchers()
-        if let t = teamIDOfApp("/Applications/Claude.app") { writers.append(ProcessMatcher(label: "Claude", teamID: t)) }
-        writers.append(ProcessMatcher(label: "Claude Code", teamID: "Q6L2SF6YDW", signingID: "com.anthropic.claude-code"))
-        return Protection(
-            id: "agentConfig", title: "AI agent & MCP config",
-            summary: "Only editors and agent apps can change MCP servers and agent hooks",
-            enforcement: e,
-            fileRules: [FileRule(paths: resolved(files) + [PathSpec(h(".claude/hooks"), prefix: true)],
-                                 processes: writers, kind: .onlyAllowed, access: .writeOnly)])
-    }
-
-    func launchAgentsProtection(_ e: Enforcement) -> Protection {
-        Protection(
-            id: "launchAgents", title: "Login persistence",
-            summary: "Writes to ~/Library/LaunchAgents",
-            enforcement: e,
-            fileRules: [FileRule(paths: [PathSpec(h("Library/LaunchAgents"), prefix: true)],
-                                 processes: [], kind: .onlyAllowed, access: .writeOnly)])
-    }
-
-    func toolchainProtection(_ e: Enforcement) -> Protection {
+    /// pyenv's own scripts. A setup script that swaps one for an implant runs it on every `python`.
+    var toolchainPaths: [PathSpec] {
         var paths = [PathSpec(h(".pyenv/libexec"), prefix: true), PathSpec(h(".pyenv/bin"), prefix: true)]
         for prefix in ["/opt/homebrew", "/usr/local"] where fileExists(prefix + "/Cellar/pyenv") {
             paths.append(PathSpec(prefix + "/Cellar/pyenv/*/libexec", prefix: true))
         }
-        return Protection(
-            id: "toolchain", title: "Toolchain shims",
-            summary: "Writes to pyenv's libexec and bin",
-            enforcement: e,
-            fileRules: [FileRule(paths: paths, processes: [], kind: .onlyAllowed, access: .writeOnly)])
+        return paths
     }
 
-    func lureProtection(_ e: Enforcement) -> Protection {
+    /// Only writes are checked, and only by the tools a malicious setup script uses: shell tools and
+    /// install scripts. `brew upgrade` (Homebrew's Ruby) and `pyenv update` (git) still work.
+    func toolchainProtection() -> Protection {
+        Protection(
+            id: "toolchain", title: "Toolchain shims",
+            summary: "Shell tools and install scripts can't change pyenv's scripts",
+            fileRules: [
+                FileRule(paths: toolchainPaths, processes: [], kind: .deniedToPackageScripts, access: .writeOnly),
+                FileRule(paths: toolchainPaths, processes: Catalog.livingOffTheLand, kind: .denied, access: .writeOnly),
+            ])
+    }
+
+    func lureProtection() -> Protection {
         let shells = ["com.apple.zsh", "com.apple.bash", "com.apple.sh", "com.apple.dash"]
         return Protection(
             id: "lures", title: "Pasted install lures",
             summary: "Blocks fake password dialogs, and shell commands that decode hidden payloads or strip quarantine",
-            enforcement: e,
             execRules: [
                 ExecRule(platformSigningIDs: ["com.apple.osascript"],
                          condition: .any([
@@ -227,27 +243,18 @@ public struct Catalog {
 
     // MARK: - Policy
 
-    /// What each protection does while Yikes is on. Fixed: Block where the allowed accessors
-    /// are known, Watch where legitimate writers are too varied to list.
-    public static let enforcement: [String: Enforcement] = [
-        "lures": .enforce, "browsers": .enforce, "keychain": .enforce, "devSecrets": .enforce,
-        "wallets": .enforce, "dotfiles": .enforce, "agentConfig": .audit, "launchAgents": .audit,
-        "toolchain": .audit,
-    ]
-
     /// The built-in rules for this home folder, plus apps the user allowed from block alerts.
     public func policy(allowed: [String: [ProcessMatcher]] = [:]) -> Policy {
-        func e(_ id: String) -> Enforcement { Catalog.enforcement[id] ?? .audit }
         var protections = [
-            lureProtection(e("lures")),
-            browserProtection(e("browsers")),
-            keychainProtection(e("keychain")),
-            devSecretsProtection(e("devSecrets")),
-            walletsProtection(e("wallets")),
-            dotfilesProtection(e("dotfiles")),
-            agentConfigProtection(e("agentConfig")),
-            launchAgentsProtection(e("launchAgents")),
-            toolchainProtection(e("toolchain")),
+            lureProtection(),
+            // Before the other credential protections: its reason names the package.
+            packageScriptsProtection(),
+            browserProtection(),
+            keychainProtection(),
+            devSecretsProtection(),
+            walletsProtection(),
+            dotfilesProtection(),
+            toolchainProtection(),
         ]
         for i in protections.indices {
             guard let extra = allowed[protections[i].id], !extra.isEmpty else { continue }

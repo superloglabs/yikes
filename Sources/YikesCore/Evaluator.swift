@@ -5,6 +5,8 @@ public enum Evaluator {
     public struct Verdict: Hashable, Sendable {
         public let allowed: Bool
         public let reason: String
+        /// Refuse without an alert.
+        public var quiet = false
     }
 
     public static func matches(_ m: ProcessMatcher, signing s: SigningInfo?, path: String) -> Bool {
@@ -18,7 +20,9 @@ public enum Evaluator {
         return true
     }
 
-    public static func evaluate(_ rule: FileRule, signing: SigningInfo?, processPath: String) -> Verdict {
+    /// `script` is the package install script that started the process, if any.
+    public static func evaluate(_ rule: FileRule, signing: SigningInfo?, processPath: String,
+                                script: PackageScript? = nil) -> Verdict {
         let who = signing?.signerDescription ?? "unknown signature"
         let hit = rule.processes.first { matches($0, signing: signing, path: processPath) }
         switch rule.kind {
@@ -28,6 +32,12 @@ public enum Evaluator {
         case .denied:
             if let hit { return Verdict(allowed: false, reason: "\(hit.label) is a tool stealer scripts use to copy secrets") }
             return Verdict(allowed: true, reason: "Not one of the blocked shell tools (\(who))")
+        case .deniedToPackageScripts:
+            if let script {
+                return Verdict(allowed: false, reason: "Started by \(script.description)",
+                               quiet: rule.quietForPackageManagers && script.isPackageManager)
+            }
+            return Verdict(allowed: true, reason: "Not started by a package install script")
         }
     }
 }

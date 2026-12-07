@@ -4,7 +4,6 @@ import Foundation
 public struct SecurityEvent: Identifiable, Hashable, Sendable {
     public enum Kind: String, Sendable {
         case fileBlocked
-        case fileAudited
         case execBlocked
     }
 

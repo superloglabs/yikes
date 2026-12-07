@@ -150,8 +150,9 @@ final class ExtensionClient: NSObject {
         let t = LogTail(path: YikesIDs.eventLogPath)
         t.start { line in
             guard let data = line.data(using: .utf8),
-                  let r = try? dec.decode(NativeEventRecord.self, from: data) else { return }
-            handler(r.securityEvent)
+                  let r = try? dec.decode(NativeEventRecord.self, from: data),
+                  let e = r.securityEvent else { return }
+            handler(e)
         }
         tail = t
     }

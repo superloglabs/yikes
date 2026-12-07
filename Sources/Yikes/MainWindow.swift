@@ -13,7 +13,6 @@ struct MainWindow: View {
                     ForEach(model.policy.protections) { p in
                         Label(Self.shortTitle(p), systemImage: Self.icon(p.id))
                             .lineLimit(1)
-                            .badge(Text(p.enforcement.label))
                             .tag(p.id)
                     }
                 }
@@ -38,7 +37,6 @@ struct MainWindow: View {
         switch p.id {
         case "browsers": return "Browser sessions"
         case "devSecrets": return "SSH & cloud keys"
-        case "agentConfig": return "AI agent config"
         case "lures": return "Install lures"
         default: return p.title
         }
@@ -52,32 +50,26 @@ struct MainWindow: View {
         case "devSecrets": return "lock.doc"
         case "wallets": return "bitcoinsign.circle"
         case "dotfiles": return "doc.text"
-        case "agentConfig": return "sparkles"
-        case "launchAgents": return "arrow.clockwise.circle"
+        case "packageScripts": return "shippingbox"
         case "toolchain": return "hammer"
         default: return "shield"
         }
     }
 }
 
+/// "Block" while Yikes is on, "Off" otherwise.
 struct EnforcementBadge: View {
-    let e: Enforcement
+    let on: Bool
     var selected = false
     var body: some View {
-        Text(e.label)
+        Text(on ? "Block" : "Off")
             .font(.caption2.weight(.semibold))
             .padding(.horizontal, 6).padding(.vertical, 2)
             .background(selected ? Color.white.opacity(0.25) : color.opacity(0.18), in: Capsule())
             .foregroundStyle(selected ? Color.white : color)
             .fixedSize()
     }
-    var color: Color {
-        switch e {
-        case .off: return .secondary
-        case .audit: return .blue
-        case .enforce: return .green
-        }
-    }
+    var color: Color { on ? .green : .secondary }
 }
 
 struct Card<Content: View>: View {
@@ -119,7 +111,7 @@ struct ProtectionDetail: View {
                 Text(protection.summary).foregroundStyle(.secondary)
             }
             Spacer()
-            EnforcementBadge(e: model.isOn ? protection.enforcement : .off)
+            EnforcementBadge(on: model.isOn)
         }
     }
 
@@ -130,7 +122,9 @@ struct ProtectionDetail: View {
             ForEach(Array(protection.fileRules.enumerated()), id: \.offset) { _, rule in
                 VStack(alignment: .leading, spacing: 6) {
                     Text(ruleSentence(rule))
-                    FlowList(items: rule.processes.map(\.label), color: rule.kind == .onlyAllowed ? .green : .red)
+                    if !rule.processes.isEmpty {
+                        FlowList(items: rule.processes.map(\.label), color: rule.kind == .onlyAllowed ? .green : .red)
+                    }
                 }
             }
             ForEach(Array(protection.execRules.enumerated()), id: \.offset) { _, r in
@@ -138,8 +132,8 @@ struct ProtectionDetail: View {
                     Image(systemName: "hand.raised.fill").foregroundStyle(.red)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(r.message)
-                        Text("Blocked · " +
-                             r.platformSigningIDs.map { $0.replacingOccurrences(of: "com.apple.", with: "") }.joined(separator: ", "))
+                        Text("Blocked · " + (r.packageScriptsOnly ? "npm, pnpm, yarn and bun, when run from an install script" :
+                             r.platformSigningIDs.map { $0.replacingOccurrences(of: "com.apple.", with: "") }.joined(separator: ", ")))
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -157,16 +151,14 @@ struct ProtectionDetail: View {
                 : "Only these may \(verb) these files. Anything else is refused with \"Operation not permitted\":"
         case .denied:
             return "These tools are refused when they try to \(verb) these files. Stealer scripts use them because they're on every Mac:"
+        case .deniedToPackageScripts:
+            return "Anything started by an npm, pnpm, yarn or bun install script (preinstall, install, postinstall, prepare) may not \(verb) these files, whatever program it is. The package manager itself still can."
         }
     }
 
     var modeSentence: String {
         if !model.isOn { return "Yikes is off: nothing is checked." }
-        switch protection.enforcement {
-        case .off: return "Off: nothing is checked."
-        case .audit: return "Watch: nothing is refused. Every access is recorded below."
-        case .enforce: return "Block: refused accesses fail with \"Operation not permitted\", appear below, and Yikes shows an alert."
-        }
+        return "Refused accesses fail with \"Operation not permitted\", appear below, and Yikes shows an alert."
     }
 
     var allowedCard: some View {
@@ -221,7 +213,7 @@ struct ProtectionDetail: View {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(probe.command, forType: .string)
                         }
-                        Text("Then check \"Who touched these files\" below.").font(.caption).foregroundStyle(.secondary)
+                        Text("Then check \"Blocked programs\" below.").font(.caption).foregroundStyle(.secondary)
                     }
                 }
             } else {
@@ -237,7 +229,7 @@ struct ProtectionDetail: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(r.blocked ? "Blocked" : "Not blocked").fontWeight(.semibold)
                 Text(r.blocked ? (r.output.isEmpty ? "Refused before it ran." : r.output)
-                     : (!model.isOn ? "Yikes is off." : protection.enforcement == .audit ? "This protection only records it." : "It went through."))
+                     : (!model.isOn ? "Yikes is off." : "It went through."))
                     .font(.caption).foregroundStyle(.secondary).lineLimit(2)
             }
         }
@@ -247,16 +239,16 @@ struct ProtectionDetail: View {
 
     var accessorsCard: some View {
         let list = model.accessors[protection.id] ?? []
-        return Card(title: "Who touched these files") {
+        return Card(title: "Blocked programs") {
             if list.isEmpty {
                 Text(model.isOn
-                     ? "Nothing yet. Accesses appear here a few seconds after they happen."
-                     : "Turn Yikes on to start recording.")
+                     ? "Nothing yet. Blocks appear here a few seconds after they happen."
+                     : "Turn Yikes on to start blocking.")
                     .foregroundStyle(.secondary)
             }
             ForEach(list) { a in
                 HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: icon(a.state)).foregroundStyle(color(a.state)).frame(width: 18)
+                    Image(systemName: "hand.raised.fill").foregroundStyle(.red).frame(width: 18)
                     VStack(alignment: .leading, spacing: 2) {
                         HStack {
                             Text(a.processName).fontWeight(.medium)
@@ -267,7 +259,7 @@ struct ProtectionDetail: View {
                             .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                     }
                     Spacer()
-                    if a.state != .allowed, model.canAllowApp(processPath: a.processPath, protection: protection) {
+                    if model.canAllowApp(processPath: a.processPath, protection: protection) {
                         Button("Always allow") { model.allowApp(processPath: a.processPath, name: a.processName, protectionID: protection.id) }
                             .controlSize(.small)
                     }
@@ -277,21 +269,6 @@ struct ProtectionDetail: View {
         }
     }
 
-    func icon(_ s: Accessor.State) -> String {
-        switch s {
-        case .allowed: return "checkmark.circle.fill"
-        case .wouldBlock: return "eye.trianglebadge.exclamationmark.fill"
-        case .blocked: return "hand.raised.fill"
-        }
-    }
-
-    func color(_ s: Accessor.State) -> Color {
-        switch s {
-        case .allowed: return .green
-        case .wouldBlock: return .orange
-        case .blocked: return .red
-        }
-    }
 }
 
 struct FlowList: View {
@@ -329,7 +306,7 @@ struct OverviewDetail: View {
                     Card(title: "Setup") { SetupList(model: model, status: s) }
                 }
                 Card(title: "Recent blocks") {
-                    let blocks = model.events.filter { $0.kind != .fileAudited }.prefix(20)
+                    let blocks = model.events.prefix(20)
                     if blocks.isEmpty { Text("None.").foregroundStyle(.secondary) }
                     ForEach(Array(blocks)) { e in
                         Text("\(e.date.formatted(date: .omitted, time: .standard))  \(e.processName) → \(Probes.tilde(e.path))")

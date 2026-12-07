@@ -10,13 +10,11 @@ final class AppModel: ObservableObject {
 
     /// The rules as the extension applies them to this user, including allowed apps.
     @Published private(set) var policy: Policy
-    private var pathIndex: PathIndex
     /// Nil when the extension can't be reached.
     @Published private(set) var extState: ExtensionState? {
         didSet {
             if extState?.allowedApps != oldValue?.allowedApps {
                 policy = catalog.policy(allowed: extState?.allowedApps ?? [:])
-                pathIndex = PathIndex(policy: policy)
             }
         }
     }
@@ -28,7 +26,7 @@ final class AppModel: ObservableObject {
     @Published var busy = false
     @Published var lastError: String?
 
-    /// Processes seen touching protected files, grouped per protection, process and verdict.
+    /// Programs blocked from protected files, grouped per protection and program.
     @Published private(set) var accessors: [String: [Accessor]] = [:]
     @Published private(set) var probeResults: [String: ProbeResult] = [:]
     @Published private(set) var probing: Set<String> = []
@@ -48,9 +46,7 @@ final class AppModel: ObservableObject {
     private var timer: Timer?
 
     init() {
-        let p = catalog.policy()
-        policy = p
-        pathIndex = PathIndex(policy: p)
+        policy = catalog.policy()
         client.onActivationChange = { [weak self] in self?.refresh() }
         client.startEvents { [weak self] e in self?.record(e) }
         refresh()
@@ -178,13 +174,13 @@ final class AppModel: ObservableObject {
 
     private func record(_ e: SecurityEvent) {
         if e.kind != .execBlocked { observe(e) }
-        if e.kind != .fileAudited, e.date > launchDate.addingTimeInterval(-2) { raiseAlert(e) }
+        if e.date > launchDate.addingTimeInterval(-2) { raiseAlert(e) }
         events.insert(e, at: 0)
         if events.count > 200 { events.removeLast(events.count - 200) }
-        if e.kind != .fileAudited { unseen += 1 }
+        unseen += 1
     }
 
-    // MARK: Who touched what
+    // MARK: Blocked programs
 
     func signing(_ path: String) -> SigningInfo? {
         if let cached = signingCache[path] { return cached }
@@ -194,14 +190,9 @@ final class AppModel: ObservableObject {
     }
 
     private func observe(_ e: SecurityEvent) {
-        guard let pid = e.protectionID, let protection = protection(pid) else { return }
-        let ri = pathIndex.matches(e.path).first { $0.0 == pid }?.1 ?? 0
-        guard ri < protection.fileRules.count else { return }
-        let rule = protection.fileRules[ri]
+        guard let pid = e.protectionID, protection(pid) != nil else { return }
         let sig = signing(e.processPath)
-        let verdict = Evaluator.evaluate(rule, signing: sig, processPath: e.processPath)
-        let state: Accessor.State = e.kind == .fileBlocked ? .blocked : (verdict.allowed ? .allowed : .wouldBlock)
-        let key = "\(e.processPath)|\(state)"
+        let key = e.processPath
         var list = accessors[pid] ?? []
         if let i = list.firstIndex(where: { $0.id == key }) {
             list[i].count += 1
@@ -210,7 +201,7 @@ final class AppModel: ObservableObject {
         } else {
             list.append(Accessor(id: key, processPath: e.processPath, processName: e.processName,
                                  signer: sig?.signerDescription ?? "unknown signature",
-                                 state: state, reason: state == .blocked ? "Blocked. " + verdict.reason : verdict.reason,
+                                 reason: e.detail ?? "Blocked by Yikes",
                                  count: 1, lastSeen: e.date, lastFile: e.path))
         }
         list.sort { $0.lastSeen > $1.lastSeen }
@@ -296,13 +287,12 @@ final class AppModel: ObservableObject {
     }
 }
 
+/// A program Yikes blocked from a protection's files.
 struct Accessor: Identifiable, Hashable {
-    enum State: String { case allowed, wouldBlock, blocked }
     let id: String
     let processPath: String
     let processName: String
     let signer: String
-    let state: State
     let reason: String
     var count: Int
     var lastSeen: Date

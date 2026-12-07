@@ -15,6 +15,8 @@ extension ArgCondition {
             return cs.contains { $0.matches(args) }
         case .flagContains(let prefix, let chars):
             return args.contains { a in a.hasPrefix(prefix) && chars.contains { a.contains($0) } }
+        case .packageManagerCommand(let commands):
+            return PackageManagerArgs.runs(commands, in: args)
         }
     }
 }
@@ -32,7 +34,7 @@ public struct PathIndex: Sendable {
 
     public init(policy: Policy) {
         var e: [Entry] = []
-        for p in policy.protections where p.enforcement != .off {
+        for p in policy.protections {
             for (i, rule) in p.fileRules.enumerated() {
                 for spec in rule.paths {
                     e.append(Entry(protectionID: p.id, ruleIndex: i,
@@ -81,7 +83,7 @@ public struct PathIndex: Sendable {
 
 public struct Decision: Equatable, Sendable {
     public let allow: Bool
-    /// Whether the access should be reported (all accesses in Watch, refusals in Block).
+    /// Whether the refusal is logged and alerted. Quiet refusals aren't.
     public let report: Bool
     public let protectionID: String?
     public let ruleIndex: Int?
@@ -92,36 +94,33 @@ public struct Decision: Equatable, Sendable {
 
 public enum Decider {
     /// Decide a file access. `isWrite` covers opening for writing, create, rename, unlink, truncate, link, clone.
+    /// `script` is the package install script that started the process, if any.
     public static func file(policy: Policy, index: PathIndex, path: String, isWrite: Bool,
-                            signing: SigningInfo?, processPath: String) -> Decision {
-        var audit: Decision?
+                            signing: SigningInfo?, processPath: String, script: PackageScript? = nil) -> Decision {
         for (pid, ri) in index.matches(path) {
             guard let p = policy.protections.first(where: { $0.id == pid }), ri < p.fileRules.count else { continue }
             let rule = p.fileRules[ri]
             if rule.access == .writeOnly && !isWrite { continue }
-            let v = Evaluator.evaluate(rule, signing: signing, processPath: processPath)
-            switch p.enforcement {
-            case .off:
-                continue
-            case .audit:
-                if audit == nil {
-                    audit = Decision(allow: true, report: true, protectionID: pid, ruleIndex: ri, reason: v.reason)
-                }
-            case .enforce:
-                if !v.allowed {
-                    return Decision(allow: false, report: true, protectionID: pid, ruleIndex: ri, reason: v.reason)
-                }
+            let v = Evaluator.evaluate(rule, signing: signing, processPath: processPath, script: script)
+            if !v.allowed {
+                return Decision(allow: false, report: !v.quiet, protectionID: pid, ruleIndex: ri, reason: v.reason)
             }
         }
-        return audit ?? .pass
+        return .pass
     }
 
-    /// Decide an exec against the lure rules.
-    public static func exec(policy: Policy, signing: SigningInfo?, args: [String]) -> Decision {
-        guard let s = signing, s.isPlatform, let sid = s.signingID else { return .pass }
-        for p in policy.protections where p.enforcement == .enforce {
-            for r in p.execRules where r.platformSigningIDs.contains(sid) && r.condition.matches(args) {
-                return Decision(allow: false, report: true, protectionID: p.id, ruleIndex: nil, reason: r.message)
+    /// Decide an exec against the exec rules. `signing` is the binary about to run; `script` is the
+    /// package install script the process descends from. `args` is only read when a rule applies,
+    /// since this runs for every exec on the Mac.
+    public static func exec(policy: Policy, signing: SigningInfo?, script: PackageScript? = nil,
+                            args: @autoclosure () -> [String]) -> Decision {
+        var argv: [String]?
+        for p in policy.protections {
+            for r in p.execRules where r.applies(signing: signing, script: script) {
+                if argv == nil { argv = args() }
+                if r.condition.matches(argv!) {
+                    return Decision(allow: false, report: true, protectionID: p.id, ruleIndex: nil, reason: r.message)
+                }
             }
         }
         return .pass
@@ -131,7 +130,7 @@ public enum Decider {
 /// One line of the extension's event log (JSON Lines), shared by the extension and the app.
 public struct NativeEventRecord: Codable, Sendable {
     public var date: Date
-    public var kind: String          // "fileBlocked" | "fileAudited" | "execBlocked"
+    public var kind: String          // "fileBlocked" | "execBlocked"
     public var protectionID: String?
     public var ruleIndex: Int?
     public var path: String
@@ -162,9 +161,11 @@ public struct NativeEventRecord: Codable, Sendable {
         self.reason = reason
     }
 
-    public var securityEvent: SecurityEvent {
+    /// Nil for kinds this version doesn't know.
+    public var securityEvent: SecurityEvent? {
+        guard let kind = SecurityEvent.Kind(rawValue: kind) else { return nil }
         var e = SecurityEvent(
-            date: date, kind: SecurityEvent.Kind(rawValue: kind) ?? .fileBlocked,
+            date: date, kind: kind,
             protectionID: protectionID, path: path, processPath: processPath,
             processName: (processPath as NSString).lastPathComponent, pid: pid, ppid: ppid,
             args: args?.joined(separator: " "), detail: reason)

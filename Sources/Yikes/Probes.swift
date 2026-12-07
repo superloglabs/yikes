@@ -8,6 +8,8 @@ struct Probe {
     let command: String
     let executable: String
     let arguments: [String]
+    /// Added to the probe's environment.
+    var environment: [String: String] = [:]
     /// False when macOS's own app-data protection would block Yikes itself, which would
     /// make the result meaningless. Those are shown as a command to run in a terminal.
     var runsInApp = true
@@ -30,6 +32,19 @@ enum Probes {
                          executable: "/usr/bin/osascript", arguments: ["-e", script])
         }
         guard let rule = p.fileRules.first else { return nil }
+        switch rule.kind {
+        case .deniedToPackageScripts where rule.access == .readWrite:
+            // wc isn't one of the blocked shell tools, so only this protection can stop it.
+            guard let target = p.fileRules.lazy.filter({ $0.kind == .deniedToPackageScripts && $0.access == .readWrite })
+                .compactMap(firstExisting).first else { return nil }
+            return Probe(description: "Reads a protected file the way a malicious postinstall script would, with the environment npm gives install scripts. wc only counts bytes.",
+                         command: "npm_lifecycle_event=postinstall npm_package_name=yikes-probe wc -c \(shellPath(target))",
+                         executable: "/usr/bin/wc", arguments: ["-c", target],
+                         environment: ["npm_lifecycle_event": "postinstall", "npm_package_name": "yikes-probe",
+                                       "npm_config_user_agent": "npm/0 yikes-probe"])
+        default:
+            break
+        }
         if let spec = rule.paths.first, isOtherAppsData(spec.path) {
             // Don't look inside: just show a typical path for the user to try from a terminal.
             let target = spec.path.replacingOccurrences(of: "/*/", with: "/Default/")
@@ -55,6 +70,9 @@ enum Probes {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: probe.executable)
         p.arguments = probe.arguments
+        if !probe.environment.isEmpty {
+            p.environment = ProcessInfo.processInfo.environment.merging(probe.environment) { $1 }
+        }
         let out = Pipe()
         p.standardOutput = FileHandle.nullDevice
         p.standardError = out

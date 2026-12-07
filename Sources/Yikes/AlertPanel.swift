@@ -92,7 +92,7 @@ struct AlertView: View {
             if a.count > 1 {
                 Text("Blocked \(a.count) times in a row.").font(.caption).foregroundStyle(.secondary)
             }
-            if !a.canAllowApp, a.event.kind != .execBlocked {
+            if !a.canAllowApp, a.event.kind != .execBlocked || a.protection?.id == "packageScripts" {
                 Text(noAllowExplanation(a))
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -124,6 +124,9 @@ struct AlertView: View {
 
     func noAllowExplanation(_ a: BlockAlert) -> String {
         let name = a.event.processName
+        if a.protection?.id == "packageScripts" {
+            return "Install scripts can't be allowed: every package you install can ship one."
+        }
         if a.signing?.isPlatform == true {
             return "\(name) can't be allowed permanently: it's a built-in tool any script can run, including a stealer's."
         }

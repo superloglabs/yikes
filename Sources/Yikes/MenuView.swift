@@ -55,7 +55,7 @@ struct MenuView: View {
     var activity: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("ACTIVITY").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
-            let shown = model.events.filter { $0.kind != .fileAudited }.prefix(25)
+            let shown = model.events.prefix(25)
             if shown.isEmpty {
                 Text("Nothing blocked yet.").font(.callout).foregroundStyle(.secondary)
             }
@@ -127,8 +127,7 @@ struct EventRow: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
-            Image(systemName: event.kind == .fileAudited ? "eye" : "hand.raised.fill")
-                .foregroundStyle(event.kind == .fileAudited ? Color.secondary : Color.red)
+            Image(systemName: "hand.raised.fill").foregroundStyle(Color.red)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.callout).lineLimit(2)
                 Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(2)
@@ -141,7 +140,6 @@ struct EventRow: View {
         let file = (event.path as NSString).abbreviatingWithTildeInPath
         switch event.kind {
         case .fileBlocked: return "Blocked \(event.processName) → \(file)"
-        case .fileAudited: return "\(event.processName) → \(file)"
         case .execBlocked: return "Blocked \(event.processName) \(event.args ?? "")"
         }
     }

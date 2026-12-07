@@ -5,10 +5,13 @@ import YikesCore
 
 // Yikes Endpoint Security system extension.
 //
-// Builds the rules from the built-in catalog for every user's home folder, subscribes only to the
-// protected paths (inverted target-path muting), decides each access with YikesCore.Decider, and
-// appends reported events as JSON Lines to a log the app tails. The app switches protection on and
-// off and adds exceptions over XPC; only the signed Yikes app may connect.
+// Builds the rules from the built-in catalog for every user's home folder and runs two clients:
+// - files: subscribes only to the protected paths (inverted target-path muting) and decides each
+//   access with YikesCore.Decider.
+// - processes: sees every fork, exec and exit, to know which processes descend from a package
+//   install script, and decides every exec against the exec rules.
+// Reported events are appended as JSON Lines to a log the app tails. The app switches protection on
+// and off and adds exceptions over XPC; only the signed Yikes app may connect.
 
 // MARK: State
 
@@ -136,6 +139,14 @@ func str(_ t: es_string_token_t) -> String {
 
 func filePath(_ f: UnsafeMutablePointer<es_file_t>) -> String { str(f.pointee.path) }
 
+/// The install script `proc` descends from, if any.
+func packageScript(_ m: UnsafePointer<es_message_t>, _ proc: es_process_t) -> PackageScript? {
+    // parent_audit_token exists from message version 4.
+    let parentVersion = m.pointee.version >= 4 ? audit_token_to_pidversion(proc.parent_audit_token) : nil
+    return scripts.script(pid: audit_token_to_pid(proc.audit_token), version: audit_token_to_pidversion(proc.audit_token),
+                          ppid: proc.ppid, parentVersion: parentVersion)
+}
+
 func signing(_ p: es_process_t) -> SigningInfo {
     let team = str(p.team_id)
     let sid = str(p.signing_id)
@@ -203,11 +214,39 @@ func fileTargets(_ m: UnsafePointer<es_message_t>) -> (paths: [String], isWrite:
     }
 }
 
-// MARK: Client
+/// The exec event inside the message. Arguments and environment are packed after the event in the
+/// message, so es_exec_arg/es_exec_env need this pointer, not a copy of the struct.
+func execEvent(_ m: UnsafePointer<es_message_t>) -> UnsafePointer<es_event_exec_t> {
+    let offset = MemoryLayout<es_message_t>.offset(of: \.event)!
+    return (UnsafeRawPointer(m) + offset).assumingMemoryBound(to: es_event_exec_t.self)
+}
+
+/// Environment entries starting with "npm_". Skips the rest without copying it: this runs on every exec.
+func npmEnvironment(_ m: UnsafePointer<es_message_t>) -> [String] {
+    let exec = execEvent(m)
+    var out: [String] = []
+    for i in 0..<es_exec_env_count(exec) {
+        let t = es_exec_env(exec, i)
+        guard t.length > 4, let p = t.data, p[0] == 0x6E, p[1] == 0x70, p[2] == 0x6D, p[3] == 0x5F else { continue }
+        out.append(str(t))
+    }
+    return out
+}
+
+func execArgs(_ m: UnsafePointer<es_message_t>) -> [String] {
+    let exec = execEvent(m)
+    return (0..<es_exec_arg_count(exec)).map { str(es_exec_arg(exec, $0)) }
+}
+
+// MARK: Clients
 
 let store = Store()
 let log = EventLog()
+let scripts = PackageScriptTracker()
+/// File events for protected paths.
 var client: OpaquePointer?
+/// Every fork, exec and exit.
+var processClient: OpaquePointer?
 
 func respond(_ c: OpaquePointer, _ m: UnsafePointer<es_message_t>, allow: Bool) {
     if m.pointee.event_type == ES_EVENT_TYPE_AUTH_OPEN {
@@ -226,29 +265,15 @@ func handle(_ c: OpaquePointer, _ m: UnsafePointer<es_message_t>) {
     let pid = audit_token_to_pid(proc.audit_token)
     let pidVersion = audit_token_to_pidversion(proc.audit_token)
 
-    if m.pointee.event_type == ES_EVENT_TYPE_AUTH_EXEC {
-        var exec = m.pointee.event.exec
-        let tproc = exec.target.pointee
-        let target = filePath(tproc.executable)
-        let args = (0..<es_exec_arg_count(&exec)).map { str(es_exec_arg(&exec, $0)) }
-        let decision = Decider.exec(policy: snap.policy, signing: signing(tproc), args: args)
-        respond(c, m, allow: decision.allow)
-        guard decision.report else { return }
-        log.write(NativeEventRecord(date: Date(), kind: "execBlocked", protectionID: decision.protectionID,
-                                    ruleIndex: nil, path: target, processPath: target, pid: pid,
-                                    pidVersion: pidVersion, ppid: proc.ppid, args: args,
-                                    lineage: lineage(from: proc.ppid), reason: decision.reason))
-        return
-    }
+    let script = packageScript(m, proc)
 
     var decision = Decision.pass
     var target = ""
     let (paths, isWrite) = fileTargets(m)
     for p in paths {
         let d = Decider.file(policy: snap.policy, index: snap.index, path: p, isWrite: isWrite,
-                             signing: sig, processPath: procPath)
-        if d.report && (!d.allow || !decision.report) { decision = d; target = p }
-        if !d.allow { break }
+                             signing: sig, processPath: procPath, script: script)
+        if !d.allow { decision = d; target = p; break }
     }
     // The user let this one process through from a block alert.
     if !decision.allow, let id = decision.protectionID,
@@ -259,22 +284,66 @@ func handle(_ c: OpaquePointer, _ m: UnsafePointer<es_message_t>) {
 
     respond(c, m, allow: decision.allow)
     guard decision.report else { return }
-    log.write(NativeEventRecord(date: Date(), kind: decision.allow ? "fileAudited" : "fileBlocked",
+    log.write(NativeEventRecord(date: Date(), kind: "fileBlocked",
                                 protectionID: decision.protectionID, ruleIndex: decision.ruleIndex,
                                 path: target, processPath: procPath, pid: pid, pidVersion: pidVersion,
                                 isWrite: isWrite, ppid: proc.ppid, args: nil,
                                 lineage: lineage(from: proc.ppid), reason: decision.reason))
 }
 
-/// Only deliver events for protected paths and the binaries the lure rules inspect.
-/// When protection is off, nothing is delivered.
+/// Fork, exec and exit for every process. Tracks install scripts even while protection is off, so
+/// processes started before it was switched on are still known.
+func handleProcess(_ c: OpaquePointer, _ m: UnsafePointer<es_message_t>) {
+    let proc = m.pointee.process.pointee
+    let pid = audit_token_to_pid(proc.audit_token)
+    switch m.pointee.event_type {
+    case ES_EVENT_TYPE_NOTIFY_FORK:
+        let child = m.pointee.event.fork.child.pointee
+        scripts.fork(parentPID: pid, parentVersion: audit_token_to_pidversion(proc.audit_token), parentPPID: proc.ppid,
+                     childPID: audit_token_to_pid(child.audit_token),
+                     childVersion: audit_token_to_pidversion(child.audit_token))
+    case ES_EVENT_TYPE_NOTIFY_EXIT:
+        scripts.exit(pid: pid)
+    case ES_EVENT_TYPE_AUTH_EXEC:
+        handleExec(c, m)
+    default:
+        break
+    }
+}
+
+func handleExec(_ c: OpaquePointer, _ m: UnsafePointer<es_message_t>) {
+    let proc = m.pointee.process.pointee
+    let tproc = m.pointee.event.exec.target.pointee
+    let pid = audit_token_to_pid(proc.audit_token)
+    // A new install script in the environment, or the one this process already descends from.
+    var script = PackageScript(environment: npmEnvironment(m)) ?? packageScript(m, proc)
+    // Describes the new image, so it's decided here rather than inherited.
+    if script != nil { script!.isPackageManager = PackageManagerArgs.startsPackageManager(execArgs(m)) }
+
+    let snap = store.current
+    let decision = snap.enabled
+        ? Decider.exec(policy: snap.policy, signing: signing(tproc), script: script, args: execArgs(m))
+        : .pass
+    // Record before responding, so file events from the new image already see it.
+    if decision.allow {
+        scripts.exec(pid: pid, newVersion: audit_token_to_pidversion(tproc.audit_token), script: script)
+    }
+    respond(c, m, allow: decision.allow)
+    guard decision.report else { return }
+    let target = filePath(tproc.executable)
+    log.write(NativeEventRecord(date: Date(), kind: "execBlocked", protectionID: decision.protectionID,
+                                ruleIndex: nil, path: target, processPath: target, pid: pid,
+                                pidVersion: audit_token_to_pidversion(proc.audit_token), ppid: proc.ppid,
+                                args: execArgs(m), lineage: lineage(from: proc.ppid),
+                                reason: script.map { "\(decision.reason). Started by \($0.description)." } ?? decision.reason))
+}
+
+/// Only deliver file events for protected paths. When protection is off, nothing is delivered.
 func applyMuting(_ c: OpaquePointer) {
     es_unmute_all_target_paths(c)
     let snap = store.current
     guard snap.enabled else { return }
-    var prefixes = snap.index.watchPrefixes
-    prefixes += ["/usr/bin/osascript", "/bin/zsh", "/bin/bash", "/bin/sh", "/bin/dash", "/usr/bin/xattr"]
-    for p in prefixes {
+    for p in snap.index.watchPrefixes {
         es_mute_path(c, p, ES_MUTE_PATH_TYPE_TARGET_PREFIX)
     }
 }
@@ -337,14 +406,14 @@ final class Control: NSObject, YikesControl, NSXPCListenerDelegate {
 
 // MARK: Start
 
-func start() {
-    store.load()
-    let result = es_new_client(&client) { c, m in handle(c, m) }
-    guard result == ES_NEW_CLIENT_RESULT_SUCCESS, let c = client else {
+/// Creates a client that never judges this extension's own process.
+func newClient(_ handler: @escaping es_handler_block_t) -> OpaquePointer {
+    var c: OpaquePointer?
+    let result = es_new_client(&c, handler)
+    guard result == ES_NEW_CLIENT_RESULT_SUCCESS, let c else {
         NSLog("Yikes ES: es_new_client failed: \(result.rawValue)")
         exit(EXIT_FAILURE)
     }
-    // Never judge our own process.
     var token = audit_token_t()
     var size = mach_msg_type_number_t(MemoryLayout<audit_token_t>.size / MemoryLayout<natural_t>.size)
     let kr = withUnsafeMutablePointer(to: &token) {
@@ -353,19 +422,34 @@ func start() {
         }
     }
     if kr == KERN_SUCCESS { es_mute_process(c, &token) }
+    return c
+}
 
-    es_invert_muting(c, ES_MUTE_INVERSION_TYPE_TARGET_PATH)
-    applyMuting(c)
-
-    var events: [es_event_type_t] = [
-        ES_EVENT_TYPE_AUTH_OPEN, ES_EVENT_TYPE_AUTH_CREATE, ES_EVENT_TYPE_AUTH_RENAME, ES_EVENT_TYPE_AUTH_UNLINK,
-        ES_EVENT_TYPE_AUTH_TRUNCATE, ES_EVENT_TYPE_AUTH_LINK, ES_EVENT_TYPE_AUTH_CLONE,
-        ES_EVENT_TYPE_AUTH_EXCHANGEDATA, ES_EVENT_TYPE_AUTH_EXEC,
-    ]
+func subscribe(_ c: OpaquePointer, _ events: [es_event_type_t]) {
+    var events = events
     guard es_subscribe(c, &events, UInt32(events.count)) == ES_RETURN_SUCCESS else {
         NSLog("Yikes ES: es_subscribe failed")
         exit(EXIT_FAILURE)
     }
+}
+
+func start() {
+    store.load()
+
+    // Process tracking first, so file decisions never miss a fork or exec.
+    let pc = newClient { c, m in handleProcess(c, m) }
+    processClient = pc
+    subscribe(pc, [ES_EVENT_TYPE_NOTIFY_FORK, ES_EVENT_TYPE_NOTIFY_EXIT, ES_EVENT_TYPE_AUTH_EXEC])
+
+    let c = newClient { c, m in handle(c, m) }
+    client = c
+    es_invert_muting(c, ES_MUTE_INVERSION_TYPE_TARGET_PATH)
+    applyMuting(c)
+    subscribe(c, [
+        ES_EVENT_TYPE_AUTH_OPEN, ES_EVENT_TYPE_AUTH_CREATE, ES_EVENT_TYPE_AUTH_RENAME, ES_EVENT_TYPE_AUTH_UNLINK,
+        ES_EVENT_TYPE_AUTH_TRUNCATE, ES_EVENT_TYPE_AUTH_LINK, ES_EVENT_TYPE_AUTH_CLONE,
+        ES_EVENT_TYPE_AUTH_EXCHANGEDATA,
+    ])
 
     listener.delegate = control
     listener.setConnectionCodeSigningRequirement(YikesIDs.appRequirement)
@@ -378,6 +462,7 @@ func start() {
         store.rebuild()
         reapply()
         store.pruneProcesses()
+        scripts.prune { kill($0, 0) == 0 || errno == EPERM }
     }
     timer.resume()
     keepAlive = timer

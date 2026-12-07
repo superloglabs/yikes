@@ -1,19 +1,7 @@
 import Foundation
 
 /// The rules Yikes enforces. Built in (see Catalog); the user only turns protection on or off
-/// and adds exceptions from block alerts.
-
-public enum Enforcement: String, Codable, CaseIterable, Sendable {
-    case off, audit, enforce
-
-    public var label: String {
-        switch self {
-        case .off: return "Off"
-        case .audit: return "Watch"
-        case .enforce: return "Block"
-        }
-    }
-}
+/// and adds exceptions from block alerts. Every rule blocks.
 
 /// Identifies a process by code signature. All non-nil fields must match.
 public struct ProcessMatcher: Codable, Hashable, Sendable {
@@ -57,6 +45,8 @@ public struct FileRule: Codable, Hashable, Sendable {
         case onlyAllowed
         /// The listed processes may not access the paths.
         case denied
+        /// Processes started by a package install script (npm, pnpm, yarn, bun) may not access the paths.
+        case deniedToPackageScripts
     }
 
     public enum Access: String, Codable, Sendable {
@@ -68,12 +58,18 @@ public struct FileRule: Codable, Hashable, Sendable {
     public var processes: [ProcessMatcher]
     public var kind: Kind
     public var access: Access
+    /// Block without an alert when the process is the package manager itself (npm, pnpm, …) reading
+    /// its own config from an install script. Some packages' install scripts run `npm install` as a
+    /// fallback; npm carries on without the file.
+    public var quietForPackageManagers: Bool
 
-    public init(paths: [PathSpec], processes: [ProcessMatcher], kind: Kind, access: Access) {
+    public init(paths: [PathSpec], processes: [ProcessMatcher], kind: Kind, access: Access,
+                quietForPackageManagers: Bool = false) {
         self.paths = paths
         self.processes = processes
         self.kind = kind
         self.access = access
+        self.quietForPackageManagers = quietForPackageManagers
     }
 }
 
@@ -87,18 +83,37 @@ public enum ArgCondition: Codable, Hashable, Sendable {
     case any([ArgCondition])
     /// Some argument starts with `prefix` and contains one of `chars`.
     case flagContains(prefix: String, chars: [String])
+    /// Runs a package manager (npm, pnpm, yarn, bun) with one of these commands.
+    case packageManagerCommand([String])
 }
 
 public struct ExecRule: Codable, Hashable, Sendable {
     /// Signing IDs of the binaries this rule applies to (Apple platform binaries).
     public var platformSigningIDs: [String]
+    /// Applies to any binary, but only in processes started by a package install script.
+    public var packageScriptsOnly: Bool
     public var condition: ArgCondition
     public var message: String
 
     public init(platformSigningIDs: [String], condition: ArgCondition, message: String) {
         self.platformSigningIDs = platformSigningIDs
+        self.packageScriptsOnly = false
         self.condition = condition
         self.message = message
+    }
+
+    public init(packageScripts condition: ArgCondition, message: String) {
+        self.platformSigningIDs = []
+        self.packageScriptsOnly = true
+        self.condition = condition
+        self.message = message
+    }
+
+    /// Whether the rule covers this exec.
+    public func applies(signing: SigningInfo?, script: PackageScript?) -> Bool {
+        if packageScriptsOnly { return script != nil }
+        guard let s = signing, s.isPlatform, let sid = s.signingID else { return false }
+        return platformSigningIDs.contains(sid)
     }
 }
 
@@ -107,7 +122,6 @@ public struct Protection: Codable, Identifiable, Hashable, Sendable {
     public var id: String
     public var title: String
     public var summary: String
-    public var enforcement: Enforcement
     public var fileRules: [FileRule]
     public var execRules: [ExecRule]
     /// Whether an app can be added as an exception. Only allowlist rules have a list to add to.
@@ -115,12 +129,11 @@ public struct Protection: Codable, Identifiable, Hashable, Sendable {
         fileRules.contains { $0.kind == .onlyAllowed }
     }
 
-    public init(id: String, title: String, summary: String, enforcement: Enforcement,
+    public init(id: String, title: String, summary: String,
                 fileRules: [FileRule] = [], execRules: [ExecRule] = []) {
         self.id = id
         self.title = title
         self.summary = summary
-        self.enforcement = enforcement
         self.fileRules = fileRules
         self.execRules = execRules
     }
