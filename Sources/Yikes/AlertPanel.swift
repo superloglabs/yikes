@@ -11,9 +11,22 @@ struct BlockAlert: Identifiable {
     let signing: SigningInfo?
     let reason: String
     let canAllowApp: Bool
+    /// Set when the extension is waiting for an answer.
+    var prompt: PromptInfo?
 }
 
-/// Shows Yikes' own floating alert when something is blocked.
+/// A question from the extension. The program is paused until the reply.
+struct PromptInfo {
+    let reply: (Bool) -> Void
+}
+
+/// A borderless panel that can take keyboard focus without activating Yikes, so the prompt's
+/// shortcuts (esc, return) work while you stay in your app.
+final class KeyPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+}
+
+/// Shows Yikes' own floating alert or question when something is blocked.
 @MainActor
 final class AlertPanel {
     private var panel: NSPanel?
@@ -24,11 +37,13 @@ final class AlertPanel {
     func show() {
         guard let model else { return }
         if panel == nil {
-            let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 300),
-                            styleMask: [.titled, .closable, .fullSizeContentView, .nonactivatingPanel],
-                            backing: .buffered, defer: false)
-            p.titleVisibility = .hidden
-            p.titlebarAppearsTransparent = true
+            let p = KeyPanel(contentRect: NSRect(x: 0, y: 0, width: 620, height: 400),
+                             styleMask: [.borderless, .nonactivatingPanel],
+                             backing: .buffered, defer: false)
+            // The card draws its own rounded corners and shadow.
+            p.isOpaque = false
+            p.backgroundColor = .clear
+            p.hasShadow = false
             p.isMovableByWindowBackground = true
             p.level = .floating
             p.hidesOnDeactivate = false
@@ -44,6 +59,7 @@ final class AlertPanel {
             panel.setFrameOrigin(NSPoint(x: f.midX - panel.frame.width / 2, y: f.midY - panel.frame.height / 2))
         }
         panel.orderFrontRegardless()
+        if model.alerts.first?.prompt != nil { panel.makeKey() }
     }
 
     func hide() { panel?.orderOut(nil) }
@@ -53,106 +69,12 @@ struct AlertView: View {
     @ObservedObject var model: AppModel
 
     var body: some View {
-        if let alert = model.alerts.first {
-            content(alert)
-        } else {
-            EmptyView()
-        }
-    }
-
-    func content(_ a: BlockAlert) -> some View {
-        let e = a.event
-        return VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .top, spacing: 12) {
-                Image(systemName: "hand.raised.fill")
-                    .font(.system(size: 28)).foregroundStyle(.red)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(headline(a)).font(.headline).fixedSize(horizontal: false, vertical: true)
-                    Text(a.protection?.title ?? "Yikes")
-                        .font(.subheadline).foregroundStyle(.secondary)
-                }
-            }
-
-            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 6) {
-                if e.kind != .execBlocked {
-                    row("File", Probes.tilde(e.path))
-                }
-                row("Program", Probes.tilde(e.processPath))
-                row("Signed by", a.signing?.signerDescription ?? "unknown")
-                if !e.lineage.isEmpty {
-                    row("Started by", e.lineage.joined(separator: " ← "))
-                }
-                if let args = e.args, !args.isEmpty {
-                    row("Command", String(args.prefix(240)))
-                }
-                row("Why", a.reason)
-            }
-            .font(.callout)
-
-            if a.count > 1 {
-                Text("Blocked \(a.count) times in a row.").font(.caption).foregroundStyle(.secondary)
-            }
-            if !a.canAllowApp, a.event.kind != .execBlocked || a.protection?.id == "packageScripts" {
-                Text(noAllowExplanation(a))
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if model.alerts.count > 1 {
-                Text("\(model.alerts.count - 1) more alert\(model.alerts.count > 2 ? "s" : "") waiting.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-
-            HStack {
-                if a.canAllowApp {
-                    Button("Always allow \(e.processName)") { model.allowAppFromAlert(a) }
-                        .help("Touch ID. \(e.processName) can always access these files.")
-                }
-                if model.canAllowProcess(e) {
-                    Button("Allow this process") { model.allowProcessFromAlert(a) }
-                        .help("Touch ID. Lets pid \(e.pid) through until it quits.")
-                }
-                Spacer()
-                Button("Open in Yikes") { model.openFromAlert(a) }
-                Button("Dismiss") { model.dismissAlert() }
-                    .keyboardShortcut(.defaultAction)
+        Group {
+            if let alert = model.alerts.first {
+                PromptView(model: model, alert: alert, prompt: alert.prompt)
             }
         }
-        .padding(20)
-        .padding(.top, 8)
-        .frame(width: 460)
-    }
-
-    func noAllowExplanation(_ a: BlockAlert) -> String {
-        let name = a.event.processName
-        if a.protection?.id == "packageScripts" {
-            return "Install scripts can't be allowed: every package you install can ship one."
-        }
-        if a.signing?.isPlatform == true {
-            return "\(name) can't be allowed permanently: it's a built-in tool any script can run, including a stealer's."
-        }
-        if a.signing?.teamID == nil {
-            return "\(name) isn't signed by a developer, so there's no identity to allow permanently."
-        }
-        return "This protection blocks specific tools; there's no list of apps to add to."
-    }
-
-    func headline(_ a: BlockAlert) -> String {
-        let e = a.event
-        switch e.kind {
-        case .execBlocked:
-            return "Yikes stopped \(e.processName) from running"
-        default:
-            let verb = e.isWrite == true ? "changing" : "reading"
-            return "Yikes stopped \(e.processName) from \(verb) \((e.path as NSString).lastPathComponent)"
-        }
-    }
-
-    @ViewBuilder
-    func row(_ label: String, _ value: String) -> some View {
-        GridRow {
-            Text(label).foregroundStyle(.secondary).gridColumnAlignment(.trailing)
-            Text(value).textSelection(.enabled).lineLimit(3).truncationMode(.middle)
-                .fixedSize(horizontal: false, vertical: true)
-        }
+        // Room for the card's shadow inside the transparent panel.
+        .padding(32)
     }
 }

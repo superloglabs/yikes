@@ -13,6 +13,7 @@ struct MainWindow: View {
                     ForEach(model.policy.protections) { p in
                         Label(Self.shortTitle(p), systemImage: Self.icon(p.id))
                             .lineLimit(1)
+                            .badge(Text(model.isOn && model.isOn(p.id) ? "On" : "Off"))
                             .tag(p.id)
                     }
                 }
@@ -36,7 +37,7 @@ struct MainWindow: View {
     static func shortTitle(_ p: Protection) -> String {
         switch p.id {
         case "browsers": return "Browser sessions"
-        case "devSecrets": return "SSH & cloud keys"
+        case "registries": return "Git & registries"
         case "lures": return "Install lures"
         default: return p.title
         }
@@ -47,7 +48,10 @@ struct MainWindow: View {
         case "lures": return "terminal"
         case "browsers": return "globe"
         case "keychain": return "key"
-        case "devSecrets": return "lock.doc"
+        case "sshKeys": return "key.horizontal"
+        case "cloud": return "cloud"
+        case "containers": return "cube"
+        case "registries": return "arrow.up.doc"
         case "wallets": return "bitcoinsign.circle"
         case "dotfiles": return "doc.text"
         case "packageScripts": return "shippingbox"
@@ -55,21 +59,6 @@ struct MainWindow: View {
         default: return "shield"
         }
     }
-}
-
-/// "Block" while Yikes is on, "Off" otherwise.
-struct EnforcementBadge: View {
-    let on: Bool
-    var selected = false
-    var body: some View {
-        Text(on ? "Block" : "Off")
-            .font(.caption2.weight(.semibold))
-            .padding(.horizontal, 6).padding(.vertical, 2)
-            .background(selected ? Color.white.opacity(0.25) : color.opacity(0.18), in: Capsule())
-            .foregroundStyle(selected ? Color.white : color)
-            .fixedSize()
-    }
-    var color: Color { on ? .green : .secondary }
 }
 
 struct Card<Content: View>: View {
@@ -96,8 +85,8 @@ struct ProtectionDetail: View {
                 header
                 ruleCard
                 if !protection.fileRules.isEmpty { filesCard }
-                if protection.allowsAddingProcesses { allowedCard }
-                tryCard
+                if protection.id != "packageScripts" && protection.alwaysAllowOffered { allowedCard }
+                if !model.deniedApps(protection.id).isEmpty { deniedCard }
                 if !protection.fileRules.isEmpty { accessorsCard }
             }
             .padding(24)
@@ -108,10 +97,14 @@ struct ProtectionDetail: View {
         HStack(alignment: .top) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(protection.title).font(.title2.weight(.semibold))
-                Text(protection.summary).foregroundStyle(.secondary)
+                Text(protection.why).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             Spacer()
-            EnforcementBadge(on: model.isOn)
+            Toggle("On", isOn: Binding(get: { model.isOn(protection.id) },
+                                       set: { model.setProtection(protection, on: $0) }))
+                .toggleStyle(.switch).labelsHidden()
+                .disabled(model.extState == nil)
+                .help("Turning a protection off asks for Touch ID.")
         }
     }
 
@@ -122,8 +115,10 @@ struct ProtectionDetail: View {
             ForEach(Array(protection.fileRules.enumerated()), id: \.offset) { _, rule in
                 VStack(alignment: .leading, spacing: 6) {
                     Text(ruleSentence(rule))
-                    if !rule.processes.isEmpty {
-                        FlowList(items: rule.processes.map(\.label), color: rule.kind == .onlyAllowed ? .green : .red)
+                    FlowList(items: model.policy.labels(rule.allow), color: .green)
+                    if !rule.quiet.isEmpty {
+                        Text("Refused without asking: " + model.policy.labels(rule.quiet).joined(separator: ", "))
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                 }
             }
@@ -132,8 +127,8 @@ struct ProtectionDetail: View {
                     Image(systemName: "hand.raised.fill").foregroundStyle(.red)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(r.message)
-                        Text("Blocked · " + (r.packageScriptsOnly ? "npm, pnpm, yarn and bun, when run from an install script" :
-                             r.platformSigningIDs.map { $0.replacingOccurrences(of: "com.apple.", with: "") }.joined(separator: ", ")))
+                        Text("Blocked · " + (r.programs.map { model.policy.labels($0).joined(separator: ", ") } ?? "any program")
+                             + (r.onlyForInstallScripts ? ", when started by an install script" : ""))
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -144,28 +139,24 @@ struct ProtectionDetail: View {
 
     func ruleSentence(_ rule: FileRule) -> String {
         let verb = rule.access == .readWrite ? "read or change" : "change"
-        switch rule.kind {
-        case .onlyAllowed:
-            return rule.processes.isEmpty
-                ? "Nothing may \(verb) these files. Every access is refused."
-                : "Only these may \(verb) these files. Anything else is refused with \"Operation not permitted\":"
-        case .denied:
-            return "These tools are refused when they try to \(verb) these files. Stealer scripts use them because they're on every Mac:"
-        case .deniedToPackageScripts:
-            return "Anything started by an npm, pnpm, yarn or bun install script (preinstall, install, postinstall, prepare) may not \(verb) these files, whatever program it is. The package manager itself still can."
+        if protection.id == "packageScripts" {
+            return "Anything started by an npm, pnpm, yarn or bun install script may not touch any file Yikes protects, whatever program it is, and programs you allowed don't count for it."
         }
+        if rule.allow.isEmpty { return "Nothing may \(verb) these files without asking you." }
+        return "Only these may \(verb) these files. Anything else asks you first:"
     }
 
     var modeSentence: String {
         if !model.isOn { return "Yikes is off: nothing is checked." }
-        return "Refused accesses fail with \"Operation not permitted\", appear below, and Yikes shows an alert."
+        if !model.isOn(protection.id) { return "This protection is off: nothing is checked." }
+        return "Anything not allowed is paused and asks you first."
     }
 
     var allowedCard: some View {
         let apps = model.allowedApps(protection.id)
         return Card(title: "Apps you allowed") {
             if apps.isEmpty {
-                Text("None. Use \"Always allow\" on a block alert to add one.").foregroundStyle(.secondary)
+                Text("None. Use \"Always allow\" on a block alert to let an app break this protection's rules.").foregroundStyle(.secondary)
             }
             ForEach(apps, id: \.self) { m in
                 HStack {
@@ -179,58 +170,34 @@ struct ProtectionDetail: View {
         }
     }
 
+    var deniedCard: some View {
+        Card(title: "Apps you always deny") {
+            ForEach(model.deniedApps(protection.id), id: \.self) { m in
+                HStack {
+                    Text(m.label)
+                    Text(m.teamID.map { "Team \($0)" } ?? m.binaryPath ?? m.signingID ?? "")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Remove") { model.removeDeniedApp(m, protectionID: protection.id) }.controlSize(.small)
+                        .help("Touch ID. \(m.label) will be asked about again.")
+                }
+            }
+        }
+    }
+
     var filesCard: some View {
-        let paths = protection.fileRules.flatMap(\.paths)
+        var seen = Set<PathSpec>()
+        let paths = protection.fileRules.flatMap(\.paths).filter { seen.insert($0).inserted }
         return Card(title: "Protected files (\(paths.count))") {
             ForEach(paths.prefix(10), id: \.self) { p in
-                Text(Probes.tilde(p.path) + (p.isPrefix ? "/…" : ""))
-                    .font(.callout.monospaced()).lineLimit(1).truncationMode(.middle)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(tilde(p.path) + (p.isPrefix ? "/…" : ""))
+                        .font(.callout.monospaced()).lineLimit(1).truncationMode(.middle)
+                    if let risk = p.risk { Text(risk).font(.caption).foregroundStyle(.secondary) }
+                }
             }
             if paths.count > 10 {
                 Text("and \(paths.count - 10) more").font(.caption).foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    // MARK: Simulated attack
-
-    var tryCard: some View {
-        Card(title: "Simulate an attack") {
-            if let probe = model.probe(for: protection) {
-                Text(probe.description).fixedSize(horizontal: false, vertical: true)
-                Text(probe.command)
-                    .font(.callout.monospaced()).textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(8).frame(maxWidth: .infinity, alignment: .leading)
-                    .background(.black.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
-                HStack {
-                    if probe.runsInApp {
-                        Button(model.probing.contains(protection.id) ? "Running…" : "Run it") { model.runProbe(protection) }
-                            .disabled(model.probing.contains(protection.id))
-                        if let r = model.probeResults[protection.id] { resultView(r) }
-                    } else {
-                        Button("Copy command") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(probe.command, forType: .string)
-                        }
-                        Text("Then check \"Blocked programs\" below.").font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-            } else {
-                Text("Nothing on this Mac to test against.").foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    func resultView(_ r: ProbeResult) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: r.blocked ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
-                .foregroundStyle(r.blocked ? .green : .orange)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(r.blocked ? "Blocked" : "Not blocked").fontWeight(.semibold)
-                Text(r.blocked ? (r.output.isEmpty ? "Refused before it ran." : r.output)
-                     : (!model.isOn ? "Yikes is off." : "It went through."))
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(2)
             }
         }
     }
@@ -255,7 +222,7 @@ struct ProtectionDetail: View {
                             Text(a.signer).font(.caption).foregroundStyle(.secondary)
                         }
                         Text(a.reason).font(.callout)
-                        Text("\(Probes.tilde(a.lastFile)) · \(a.count)× · last \(a.lastSeen.formatted(date: .omitted, time: .standard))")
+                        Text("\(tilde(a.lastFile)) · \(a.count)× · last \(a.lastSeen.formatted(date: .omitted, time: .standard))")
                             .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                     }
                     Spacer()
@@ -305,11 +272,12 @@ struct OverviewDetail: View {
                 if let s = model.status, !s.ready {
                     Card(title: "Setup") { SetupList(model: model, status: s) }
                 }
+
                 Card(title: "Recent blocks") {
-                    let blocks = model.events.prefix(20)
+                    let blocks = model.events.filter { !$0.allowed }.prefix(20)
                     if blocks.isEmpty { Text("None.").foregroundStyle(.secondary) }
                     ForEach(Array(blocks)) { e in
-                        Text("\(e.date.formatted(date: .omitted, time: .standard))  \(e.processName) → \(Probes.tilde(e.path))")
+                        Text("\(e.date.formatted(date: .omitted, time: .standard))  \(e.processName) → \(tilde(e.path))")
                             .font(.callout.monospaced()).lineLimit(1).truncationMode(.middle)
                     }
                 }

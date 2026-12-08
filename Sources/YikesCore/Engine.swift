@@ -24,6 +24,16 @@ public struct SecurityEvent: Identifiable, Hashable, Sendable {
     public let ppid: Int32
     /// Ancestors of the process, nearest first (e.g. ["bash", "Terminal"]).
     public var lineage: [String] = []
+    /// The user was already asked about it.
+    public var prompted = false
+    /// The user allowed it when asked.
+    public var allowed = false
+    /// Refused without an alert or a question (only kept in history).
+    public var quiet = false
+    /// What an attacker gets from the file.
+    public var risk: String?
+    /// The program macOS holds responsible for the process, usually the app it came from.
+    public var responsiblePath: String?
     public let detail: String?
 
     public init(date: Date, kind: Kind, protectionID: String?, path: String, processPath: String,

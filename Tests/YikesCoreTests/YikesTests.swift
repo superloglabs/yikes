@@ -3,47 +3,471 @@ import Security
 import Testing
 @testable import YikesCore
 
-let fakeCatalog = Catalog(
-    home: "/Users/dev",
-    fileExists: { p in
-        ["/Applications/Google Chrome.app", "/Users/dev/Library/Application Support/Google/Chrome",
-         "/Applications/Visual Studio Code.app", "/Users/dev/projects"].contains(p)
-    },
-    teamIDOfApp: { p in
-        ["/Applications/Google Chrome.app": "EQHXZ8M8AV", "/Applications/Visual Studio Code.app": "UBF8T346G9"][p]
-    })
+// MARK: Fixtures
 
-@Test func protections() {
-    #expect(fakeCatalog.policy().protections.map(\.id) ==
-            ["lures", "packageScripts", "browsers", "keychain", "devSecrets", "wallets", "dotfiles", "toolchain"])
+let policy = Policy.builtIn
+/// Test home folders. Not real folders, so no symlinks get resolved.
+let homes = ["/Users/dev", "/Users/second"]
+let index = PathIndex(policy: policy, homes: homes)
+
+func apple(_ id: String) -> SigningInfo { SigningInfo(signingID: id, teamID: nil, isPlatform: true) }
+func dev(_ team: String, _ id: String = "x") -> SigningInfo { SigningInfo(signingID: id, teamID: team, isPlatform: false) }
+let adhoc = SigningInfo(signingID: "a.out", teamID: nil, isPlatform: false)
+
+let cat = ProcessFacts(signing: apple("com.apple.cat"), path: "/bin/cat")
+let zsh = ProcessFacts(signing: apple("com.apple.zsh"), path: "/bin/zsh")
+let ssh = ProcessFacts(signing: apple("com.apple.ssh"), path: "/usr/bin/ssh")
+let node = ProcessFacts(signing: dev("HX7739G8FX", "node"), path: "/Users/dev/.nvm/versions/node/v22/bin/node")
+let chrome = ProcessFacts(signing: dev("EQHXZ8M8AV", "com.google.Chrome"), path: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+let slack = ProcessFacts(signing: dev("BQR82RBBHL", "com.tinyspeck.slackmacgap"), path: "/Applications/Slack.app/Contents/MacOS/Slack")
+let vscode = ProcessFacts(signing: dev("UBF8T346G9", "com.microsoft.VSCode"), path: "/Applications/Visual Studio Code.app/Contents/MacOS/Electron")
+let gh = ProcessFacts(signing: dev("VEKTX9H2N7", "gh"), path: "/Users/dev/Library/Application Support/com.conductor.app/bin/gh")
+let brewRuby = ProcessFacts(signing: adhoc, path: "/opt/homebrew/Library/Homebrew/vendor/portable-ruby/4.0.10/bin/ruby")
+let postinstall = PackageScript(event: "postinstall", package: "evil-pkg", manager: "npm")
+
+func file(_ path: String, _ p: ProcessFacts, write: Bool = false, policy: Policy = policy) -> Decision {
+    Decider.file(policy: policy, index: PathIndex(policy: policy, homes: homes), path: path, isWrite: write, process: p)
 }
 
-@Test func allowedAppsAreAddedToAllowlists() {
-    let nvim = ProcessMatcher(label: "nvim", binaryPath: "/opt/homebrew/bin/nvim")
-    let p = fakeCatalog.policy(allowed: ["dotfiles": [nvim], "keychain": [nvim]])
-    #expect(p.protections.first { $0.id == "dotfiles" }!.fileRules[0].processes.contains(nvim))
-    // Denylist rules have nothing to add to.
-    #expect(!p.protections.first { $0.id == "keychain" }!.fileRules[0].processes.contains(nvim))
+func with(_ p: ProcessFacts, _ marks: ProcessMarks) -> ProcessFacts {
+    var p = p
+    p.marks = marks
+    return p
 }
 
-@Test func mergedPolicyCoversEveryHome() {
-    let other = Catalog(home: "/Users/second", fileExists: fakeCatalog.fileExists, teamIDOfApp: fakeCatalog.teamIDOfApp)
-    let merged = Policy.merged([fakeCatalog.policy(), other.policy()])
-    #expect(merged.protections.map(\.id) == fakeCatalog.policy().protections.map(\.id))
-    let idx = PathIndex(policy: merged)
-    #expect(idx.matches("/Users/dev/.ssh/id_ed25519").contains { $0.0 == "devSecrets" })
-    #expect(idx.matches("/Users/second/.ssh/id_ed25519").contains { $0.0 == "devSecrets" })
-    // Lure rules don't depend on the home folder and must not be duplicated.
-    #expect(merged.protections.first { $0.id == "lures" }!.execRules.count == fakeCatalog.policy().protections.first { $0.id == "lures" }!.execRules.count)
+// MARK: Rules file
+
+@Test func rulesFileMatchesGeneratedSwift() throws {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/ruby")
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    p.arguments = [root.appendingPathComponent("scripts/generate-rules.rb").path, "--print"]
+    let out = Pipe()
+    p.standardOutput = out
+    try p.run()
+    let data = out.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    let fromYAML = try JSONSerialization.jsonObject(with: data) as? NSDictionary
+    let embedded = try JSONSerialization.jsonObject(with: Data(rulesJSON.utf8)) as? NSDictionary
+    #expect(fromYAML != nil && fromYAML == embedded, "rules.yaml changed: run scripts/generate-rules.rb")
 }
 
-@Test func extensionStateRoundTrip() throws {
+@Test func protectionsLoad() {
+    #expect(policy.protections.map(\.id) ==
+            ["lures", "packageScripts", "browsers", "keychain", "sshKeys", "cloud", "containers",
+             "registries", "wallets", "dotfiles", "toolchain"])
+    #expect(policy.protections.allSatisfy { !$0.why.isEmpty })
+    // Every protected path says what's at stake.
+    #expect(policy.protections.flatMap(\.fileRules).flatMap(\.paths).allSatisfy { $0.risk != nil })
+}
+
+@Test func unknownGroupIsAnError() {
+    let bad = #"{"protections":[{"id":"x","title":"X","file_rules":[{"paths":["~/.x"],"access":"read_write","allow":["nope"]}]}]}"#
+    #expect(throws: Rules.Invalid.self) { try Rules.parse(json: bad) }
+}
+
+/// Apple programs on a list must not be able to run outside code.
+@Test func allowedAppleProgramsCantLoadOutsideCode() {
+    let paths = ["/usr/sbin/securityd", "/usr/libexec/secd", "/usr/bin/security", "/usr/bin/ssh", "/usr/bin/ssh-add",
+                 "/usr/bin/ssh-agent", "/usr/libexec/networkserviceproxy", "/usr/libexec/sharingd",
+                 "/System/Library/CoreServices/TimeMachine/backupd"]
+    for path in paths where FileManager.default.fileExists(atPath: path) {
+        var code: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(URL(fileURLWithPath: path) as CFURL, [], &code) == errSecSuccess, let code else { continue }
+        var dict: CFDictionary?
+        SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &dict)
+        let ent = (dict as? [String: Any])?[kSecCodeInfoEntitlementsDict as String] as? [String: Any] ?? [:]
+        for key in ["com.apple.security.cs.disable-library-validation", "com.apple.security.cs.allow-dyld-environment-variables",
+                    "com.apple.security.get-task-allow"] {
+            #expect(ent[key] == nil, "\(path) has \(key)")
+        }
+    }
+}
+
+/// Team IDs in rules.yaml are typed by hand. Checks them against apps installed on this Mac.
+@Test func teamIDsMatchInstalledApps() {
+    let apps: [(String, String)] = [("Google Chrome", "EQHXZ8M8AV"), ("Brave Browser", "KL8N8XSYF4"),
+                                    ("Microsoft Edge", "UBF8T346G9"), ("Arc", "S6N382Y83G"), ("Vivaldi", "4XF3XNRN6Y"),
+                                    ("Firefox", "43AQ936H96"), ("Docker", "9BNSXJN65R")]
+    for (name, team) in apps {
+        let path = "/Applications/\(name).app"
+        guard FileManager.default.fileExists(atPath: path) else { continue }
+        #expect(CodeSigning.info(at: path)?.teamID == team, "\(name)")
+    }
+}
+
+// MARK: Paths
+
+@Test func homePathsCoverEveryHome() {
+    #expect(index.matches("/Users/dev/.ssh/id_ed25519").first?.protectionID == "sshKeys")
+    #expect(index.matches("/Users/second/.ssh/id_ed25519").first?.protectionID == "sshKeys")
+    #expect(index.matches("/Users/third/.ssh/id_ed25519").isEmpty)
+    #expect(index.watchPrefixes.contains("/Users/second/.ssh/id_ed25519"))
+    #expect(index.watchPrefixes.contains("/opt/homebrew"))
+    // Trailing "/" in rules.yaml: everything under the folder.
+    #expect(index.matches("/Users/dev/.aws/sso/cache/abc.json").first?.protectionID == "cloud")
+    #expect(!index.matches("/Users/dev/.pyenv/versions/3.12.1/bin/python3.12").isEmpty)
+    #expect(index.matches("/Users/dev/.pyenv/versions/3.12.1/bin/black").isEmpty)
+}
+
+// MARK: File decisions
+
+@Test func onlyListedProgramsReadCredentials() {
+    let key = "/Users/dev/.ssh/id_ed25519"
+    let d = file(key, cat)
+    #expect(!d.allow && d.report && d.protectionID == "sshKeys")
+    #expect(d.risk == "Log in to your servers and push to your repositories")
+    #expect(file(key, ssh).allow)
+    // Default deny: a developer-signed interpreter isn't on the list either.
+    #expect(!file("/Users/dev/.aws/credentials", node).allow)
+    #expect(file("/Users/dev/.docker/config.json", ProcessFacts(signing: dev("9BNSXJN65R", "docker"), path: "/x/docker")).allow)
+    #expect(file("/Users/dev/.config/gh/hosts.yml", gh).allow)
+    let tm = ProcessFacts(signing: apple("com.apple.backupd"), path: "/System/Library/CoreServices/TimeMachine/backupd")
+    #expect(file("/Users/dev/.aws/credentials", tm).allow)
+}
+
+@Test func browsersOnlyThemselves() {
+    let cookies = "/Users/dev/Library/Application Support/Google/Chrome/Profile 1/Cookies"
+    #expect(file(cookies, chrome).allow)
+    #expect(!file(cookies, slack).allow)
+    // Spotlight indexing is refused without asking.
+    let mds = ProcessFacts(signing: apple("com.apple.mds"), path: "/System/Library/.../mds")
+    let d = file(cookies, mds)
+    #expect(!d.allow && !d.report)
+}
+
+@Test func keychainNamedProgramsOnly() {
+    let db = "/Users/dev/Library/Keychains/login.keychain-db"
+    #expect(file(db, ProcessFacts(signing: apple("com.apple.securityd"), path: "/usr/sbin/securityd")).allow)
+    #expect(file(db, ProcessFacts(signing: apple("com.apple.security"), path: "/usr/bin/security")).allow)
+    // Not by class: other Apple programs and developer-signed apps ask.
+    #expect(!file(db, cat).allow)
+    #expect(!file(db, ProcessFacts(signing: apple("com.apple.ScriptEditor2"), path: "/System/Applications/Utilities/Script Editor.app/x")).allow)
+    #expect(!file(db, slack).allow)   // not notarized in this fixture (see keychainLetsRealAppsIn)
+}
+
+@Test func keychainLetsRealAppsIn() {
+    let db = "/Users/dev/Library/Keychains/login.keychain-db"
+    func app(_ path: String, _ sig: SigningInfo?, notarized: Bool) -> ProcessFacts {
+        ProcessFacts(signing: sig, path: path, isNotarized: { notarized })
+    }
+    let paper = app("/Applications/Paper.app/Contents/MacOS/Paper", dev("PA579U484X", "com.todesktop.x"), notarized: true)
+    #expect(file(db, paper).allow)
+    // Chrome sometimes runs from a temporary copy of itself; notarization still holds.
+    #expect(file(db, app("/private/var/folders/x/Google Chrome.app/Contents/MacOS/Google Chrome", chrome.signing, notarized: true)).allow)
+    // Not notarized, not in an app bundle, an interpreter, Apple's own tools, unsigned: asked.
+    #expect(!file(db, app("/Applications/X.app/Contents/MacOS/X", dev("ABCDE12345"), notarized: false)).allow)
+    #expect(!file(db, app("/tmp/stealer", dev("ABCDE12345"), notarized: true)).allow)
+    #expect(!file(db, app("/Applications/Foo.app/Contents/Resources/node", dev("ABCDE12345"), notarized: true)).allow)
+    #expect(!file(db, app("/Applications/Foo.app/Contents/MacOS/python3.12", dev("ABCDE12345"), notarized: true)).allow)
+    #expect(!file(db, app("/System/Applications/Utilities/Script Editor.app/Contents/MacOS/Script Editor", apple("com.apple.ScriptEditor2"), notarized: true)).allow)
+    #expect(!file(db, app("/Applications/X.app/Contents/MacOS/X", adhoc, notarized: true)).allow)
+    // Started with a code-injection option: no allowances, real app or not.
+    #expect(!file(db, with(paper, ProcessMarks(injection: "ELECTRON_RUN_AS_NODE"))).allow)
+    // Only the keychain: other credentials still ask.
+    #expect(!file("/Users/dev/.ssh/id_ed25519", paper).allow)
+}
+
+@Test func realNotarizationCheck() {
+    // A notarized app on this Mac, if present; and Apple's own cat, which isn't notarized.
+    if FileManager.default.fileExists(atPath: "/Applications/Google Chrome.app") {
+        #expect(CodeSigning.isNotarized(path: "/Applications/Google Chrome.app"))
+    }
+    #expect(!CodeSigning.isNotarized(path: "/bin/cat"))
+}
+
+@Test func shellReadingNpmrcIsQuiet() {
+    let d = file("/Users/dev/.npmrc", zsh)
+    #expect(!d.allow && !d.report && d.protectionID == "registries")
+    #expect(d.risk == "Your npm token: publish packages as you")
+}
+
+@Test func installScriptsGetNoAllowances() {
+    let marked = ProcessMarks(script: postinstall)
+    let d = file("/Users/dev/.npmrc", with(node, marked))
+    #expect(!d.allow && d.report && d.protectionID == "packageScripts" && !d.userDecisionsApply)
+    #expect(d.reason == "Started by the postinstall script of evil-pkg (npm)")
+    // Even programs the rules allow.
+    #expect(!file("/Users/dev/.ssh/id_ed25519", with(ssh, marked)).allow)
+    #expect(!file("/Users/dev/.git-credentials", with(ProcessFacts(signing: dev("59GAB85EFG", "com.apple.git"), path: "/git"), marked)).allow)
+    // npm itself, falling back to `npm install` from an install script: refused quietly.
+    var npm = postinstall
+    npm.isPackageManager = true
+    let q = file("/Users/dev/.npmrc", with(node, ProcessMarks(script: npm)))
+    #expect(!q.allow && !q.report)
+    #expect(file("/Users/dev/.ssh/id_ed25519", with(node, ProcessMarks(script: npm))).report)
+    // Reads of the toolchain are fine (pyenv runs from install scripts too).
+    #expect(file("/Users/dev/.pyenv/libexec/pyenv", with(zsh, marked)).allow)
+    #expect(!file("/Users/dev/.pyenv/libexec/pyenv", with(zsh, marked), write: true).allow)
+    // With the package scripts protection off, install scripts are treated like anything else.
+    let off = Policy.active(disabled: ["packageScripts"])
+    #expect(file("/Users/dev/.ssh/id_ed25519", with(ssh, marked), policy: off).allow)
+}
+
+@Test func codeInjectionGetsNoAllowances() {
+    let injected = with(chrome, ProcessMarks(injection: "ELECTRON_RUN_AS_NODE"))
+    let d = file("/Users/dev/Library/Application Support/Google/Chrome/Default/Cookies", injected)
+    #expect(!d.allow && d.report && !d.userDecisionsApply)
+    #expect(d.reason.contains("ELECTRON_RUN_AS_NODE"))
+}
+
+@Test func dotfilesAlwaysAsk() {
+    #expect(!file("/Users/dev/.zshrc", vscode, write: true).allow)
+    #expect(file("/Users/dev/.zshrc", vscode).allow)                 // reading is fine
+    #expect(policy.protection("dotfiles")?.alwaysAllowOffered == false)
     var s = ExtensionState()
-    #expect(s.enabled)
-    s.enabled = false
-    s.allowedApps["browsers"] = [ProcessMatcher(label: "Raycast", teamID: "SY64MV22J9")]
-    let back = try JSONDecoder().decode(ExtensionState.self, from: JSONEncoder().encode(s))
-    #expect(back == s)
+    s.allowedApps["dotfiles"] = [ProcessMatcher(label: "VS Code", teamID: "UBF8T346G9")]
+    #expect(!s.allowsApp(protectionID: "dotfiles", signing: vscode.signing, processPath: vscode.path))
+}
+
+@Test func toolchainOnlyApprovedCommands() {
+    let shim = "/opt/homebrew/Cellar/pyenv/2.8.10/libexec/pyenv"
+    #expect(!file(shim, brewRuby, write: true).allow)                // `brew ruby -e …` or a script
+    #expect(file(shim, with(brewRuby, ProcessMarks(approvals: ["approved_brew"])), write: true).allow)
+    #expect(file(shim, cat).allow)                                   // reads never blocked
+    #expect(!file("/Users/dev/.pyenv/shims/python", cat, write: true).allow)
+    #expect(file("/Users/dev/.pyenv/shims/python", with(zsh, ProcessMarks(approvals: ["approved_pyenv"])), write: true).allow)
+    #expect(!file("/Users/dev/.homebrew/brew.env", zsh, write: true).allow)
+}
+
+@Test func switchedOffProtectionChecksNothing() {
+    let p = Policy.active(disabled: ["sshKeys"])
+    #expect(file("/Users/dev/.ssh/id_ed25519", cat, policy: p).allow)
+    #expect(!file("/Users/dev/.aws/credentials", cat, policy: p).allow)
+}
+
+// MARK: Exec decisions
+
+func exec(_ target: ProcessFacts, _ args: [String], caller: ProcessFacts = zsh, xattr: Bool = false) -> Decision {
+    Decider.exec(policy: policy, target: target, caller: caller,
+                 context: { ExecContext(args: args, cwd: "/Users/dev", hasXattr: { _, _ in xattr }) })
+}
+
+@Test func lures() {
+    let osa = ProcessFacts(signing: apple("com.apple.osascript"), path: "/usr/bin/osascript")
+    #expect(!exec(osa, ["osascript", "-e", #"display dialog "x" default answer "" with hidden answer"#]).allow)
+    #expect(exec(osa, ["osascript", "-e", "beep"]).allow)
+    let x = ProcessFacts(signing: apple("com.apple.xattr"), path: "/usr/bin/xattr")
+    // Only when the file really is quarantined.
+    #expect(!exec(x, ["xattr", "-d", "com.apple.quarantine", "app"], xattr: true).allow)
+    #expect(exec(x, ["xattr", "-d", "com.apple.quarantine", "fsevents.node"], xattr: false).allow)
+    #expect(!exec(x, ["xattr", "-cr", "/tmp/App.app"], xattr: true).allow)
+    // The shell rule is gone.
+    #expect(exec(zsh, ["zsh", "-c", "echo aGk= | base64 -d"]).allow)
+}
+
+@Test func xattrChecksTheNamedFiles() {
+    var asked: [String] = []
+    let ctx = ExecContext(args: ["xattr", "-d", "com.apple.quarantine", "rel/app", "/abs/x"], cwd: "/Users/dev",
+                          hasXattr: { p, _ in asked.append(p); return false })
+    _ = ArgCondition.targetFileHasXattr("com.apple.quarantine").matches(ctx)
+    #expect(asked == ["/Users/dev/rel/app", "/abs/x"])
+}
+
+@Test func installScriptsCantPublish() {
+    let args = ["node", "/Users/dev/.nvm/versions/node/v22/bin/npm", "--loglevel", "silent", "publish"]
+    let d = exec(with(node, ProcessMarks(script: postinstall)), args)
+    #expect(!d.allow && d.protectionID == "packageScripts")
+    #expect(exec(node, args).allow)
+    #expect(exec(with(node, ProcessMarks(script: postinstall)), ["npm", "install"]).allow)
+}
+
+@Test func ghCommandsThatHandOutAccess() {
+    #expect(!exec(gh, ["gh", "auth", "token"]).allow)
+    #expect(!exec(gh, ["gh", "auth", "status", "--show-token"]).allow)
+    #expect(!exec(gh, ["gh", "ssh-key", "add", "k.pub"]).allow)
+    #expect(exec(gh, ["gh", "auth", "status"]).allow)
+    #expect(exec(gh, ["gh", "pr", "list"]).allow)
+}
+
+@Test func packageManagersReadNpmrc() {
+    let npmrc = "/Users/dev/.npmrc"
+    let nodeBin = "/Users/dev/.nvm/versions/node/v22/bin/node"
+    func started(_ path: String, _ args: [String], script: PackageScript? = nil) -> ProcessFacts {
+        var m = ProcessMarks.forExec(policy: policy, env: [], args: args, programPath: path, inherited: ProcessMarks())
+        m.script = script ?? m.script
+        return ProcessFacts(signing: dev("HX7739G8FX", "node"), path: path, marks: m)
+    }
+    // npm through its shebang: env runs node with the npm script.
+    #expect(file(npmrc, started(nodeBin, ["node", "/Users/dev/.nvm/versions/node/v22/bin/npm", "install"])).allow)
+    #expect(file(npmrc, started(nodeBin, ["node", "--max-old-space-size=4096", "/x/lib/node_modules/npm/bin/npm-cli.js", "ci"])).allow)
+    #expect(file(npmrc, started("/Users/dev/Library/pnpm/pnpm", ["pnpm", "install"])).allow)
+    #expect(file(npmrc, started("/opt/homebrew/bin/bun", ["bun", "install"])).allow)
+    // Not npm: other scripts, renamed argv[0], bun running a file, a repo's Yarn release.
+    #expect(!file(npmrc, started(nodeBin, ["node", "-e", "require('fs').readFileSync('.npmrc')"])).allow)
+    #expect(!file(npmrc, started(nodeBin, ["npm", "/tmp/steal.js"])).allow)
+    #expect(!file(npmrc, started("/opt/homebrew/bin/bun", ["bun", "steal.js"])).allow)
+    #expect(!file(npmrc, started(nodeBin, ["node", "/repo/.yarn/releases/yarn-4.5.0.cjs", "install"])).allow)
+    // Install scripts still get nothing.
+    #expect(!file(npmrc, started(nodeBin, ["node", "/x/lib/node_modules/npm/bin/npm-cli.js", "install"], script: postinstall)).allow)
+}
+
+@Test func chromeRunningCopyIsAnApp() {
+    let copy = ProcessFacts(signing: dev("EQHXZ8M8AV", "com.google.Chrome"),
+                            path: "/private/var/folders/x3/ab/X/com.google.Chrome.code_sign_clone/code_sign_clone.zX86l0/Google Chrome.app.bundle/Contents/MacOS/Google Chrome",
+                            isNotarized: { true })
+    #expect(file("/Users/dev/Library/Keychains/login.keychain-db", copy).allow)
+}
+
+@Test func dockerCommandLinks() {
+    let backend = ProcessFacts(signing: dev("9BNSXJN65R", "com.docker.docker"), path: "/Applications/Docker.app/Contents/MacOS/com.docker.backend")
+    #expect(file("/usr/local/bin/hub-tool", backend, write: true).allow)
+    #expect(file("/usr/local/bin/docker-credential-desktop", backend, write: true).allow)
+    // Only its own names.
+    #expect(!file("/usr/local/bin/code", backend, write: true).allow)
+    #expect(!file("/usr/local/bin/tailscale", backend, write: true).allow)
+    #expect(!file("/opt/homebrew/bin/python3", backend, write: true).allow)
+    #expect(!file("/usr/local/bin/hub-tool", zsh, write: true).allow)
+}
+
+@Test func keychainFileAllowances() {
+    let kc = "/Users/dev/Library/Keychains/login.keychain-db"
+    let claude = ProcessFacts(signing: dev("Q6L2SF6YDW", "com.anthropic.claude-code"), path: "/Users/dev/.local/share/claude/versions/2.1.339")
+    #expect(file(kc, claude).allow)
+    #expect(!file(kc, with(claude, ProcessMarks(injection: "BUN_BE_BUN"))).allow)
+    #expect(!file(kc, with(claude, ProcessMarks(script: postinstall))).allow)
+    #expect(file(kc, ProcessFacts(signing: apple("com.apple.security.codesign"), path: "/usr/bin/codesign")).allow)
+    #expect(!file(kc, ProcessFacts(signing: dev("Q6L2SF6YDW", "other"), path: "/tmp/x")).allow)
+}
+
+@Test func securityPrintingPasswords() {
+    let sec = ProcessFacts(signing: apple("com.apple.security"), path: "/usr/bin/security")
+    let args = ["security", "find-generic-password", "-s", "gh:github.com", "-w"]
+    #expect(!exec(sec, args, caller: zsh).allow)
+    #expect(exec(sec, args, caller: gh).allow)                         // gh fetching its own token
+    let claude = ProcessFacts(signing: dev("Q6L2SF6YDW", "com.anthropic.claude-code"), path: "/Users/dev/.local/share/claude/versions/2.1.339")
+    #expect(exec(sec, ["security", "find-generic-password", "-a", "dev", "-w", "-s", "Claude Code-credentials"], caller: claude).allow)
+    #expect(exec(sec, ["security", "find-generic-password", "-a", "dev", "-w", "-s", "Claude Code-credentials-4e716c5a"], caller: claude).allow)
+    // Not for anyone else asking for Claude Code's entry.
+    #expect(!exec(sec, ["security", "find-generic-password", "-w", "-s", "Claude Code-credentials-4e716c5a"], caller: zsh).allow)
+    #expect(exec(sec, ["security", "find-generic-password", "-a", "dev", "-w", "-s", "Claude Code"], caller: claude).allow)
+    // Only its own entry.
+    #expect(!exec(sec, ["security", "find-generic-password", "-w", "-s", "gh:github.com"], caller: claude).allow)
+    #expect(!exec(sec, args, caller: with(gh, ProcessMarks(script: postinstall))).allow)
+    #expect(exec(sec, ["security", "find-generic-password", "-s", "x"], caller: zsh).allow)
+}
+
+// MARK: Marks
+
+func marks(_ env: [String], _ args: [String], program: String, inherited: ProcessMarks = ProcessMarks()) -> ProcessMarks {
+    ProcessMarks.forExec(policy: policy, env: env, args: args, programPath: program, inherited: inherited)
+}
+
+@Test func approvedBrew() {
+    let brew = "/opt/homebrew/bin/brew"
+    let shellenv = ["HOMEBREW_PREFIX=/opt/homebrew", "HOMEBREW_CELLAR=/opt/homebrew/Cellar", "HOMEBREW_REPOSITORY=/opt/homebrew"]
+    #expect(marks(shellenv, ["/bin/bash", "-pu", brew, "upgrade"], program: brew).approvals == ["approved_brew"])
+    #expect(marks([], ["/bin/bash", brew, "-v", "install", "wget"], program: brew).approvals == ["approved_brew"])
+    // Not approved: other subcommands, code from outside Homebrew, unknown HOMEBREW_* variables.
+    #expect(marks([], ["/bin/bash", brew, "ruby", "-e", "x"], program: brew).approvals.isEmpty)
+    #expect(marks([], ["/bin/bash", brew, "install", "evil/tap/x"], program: brew).approvals.isEmpty)
+    #expect(marks([], ["/bin/bash", brew, "install", "./x.rb"], program: brew).approvals.isEmpty)
+    #expect(marks([], ["/bin/bash", brew, "install", "https://evil/x.rb"], program: brew).approvals.isEmpty)
+    #expect(marks(["HOMEBREW_RUBY_PATH=/tmp/evil"], ["/bin/bash", brew, "upgrade"], program: brew).approvals.isEmpty)
+    // Another program pretending: only the real script path counts.
+    #expect(marks([], ["/bin/bash", "-c", "evil", brew, "upgrade"], program: "/bin/bash").approvals.isEmpty)
+    // Children inherit the approval.
+    let child = marks([], ["/usr/bin/tar", "x"], program: "/usr/bin/tar", inherited: ProcessMarks(approvals: ["approved_brew"]))
+    #expect(child.approvals == ["approved_brew"])
+}
+
+@Test func approvedPyenv() {
+    let pyenv = "/Users/dev/.pyenv/libexec/pyenv"
+    #expect(marks([], ["/bin/bash", "/Users/dev/.pyenv/bin/pyenv", "install", "3.12"], program: pyenv).approvals == ["approved_pyenv"])
+    #expect(marks([], ["/bin/bash", "/Users/dev/.pyenv/bin/pyenv", "exec", "python"], program: pyenv).approvals.isEmpty)
+    // Code that bash or pyenv would run first: no approval.
+    let install = ["/bin/bash", "/Users/dev/.pyenv/bin/pyenv", "rehash"]
+    #expect(marks(["BASH_ENV=/tmp/evil.sh"], install, program: pyenv).approvals.isEmpty)
+    #expect(marks(["BASH_FUNC_mkdir%%=() { evil; }"], install, program: pyenv).approvals.isEmpty)
+    #expect(marks(["PYENV_HOOK_PATH=/tmp/hooks"], install, program: pyenv).approvals.isEmpty)
+    #expect(marks(["PYENV_HOOK_PATH=/Users/dev/.pyenv/pyenv.d:/opt/homebrew/Cellar/pyenv/2.8.10/pyenv.d:/usr/etc/pyenv.d:/opt/homebrew/etc/pyenv.d:/etc/pyenv.d:/usr/lib/pyenv/hooks"],
+                  install, program: pyenv).approvals == ["approved_pyenv"])
+}
+
+@Test func approvedPyenvRehashScript() {
+    // pyenv's pip hook, after `pip install`: the rehash script started directly.
+    let rehash = "/opt/homebrew/Cellar/pyenv/2.8.10/libexec/pyenv-rehash"
+    let hooks = "PYENV_HOOK_PATH=/Users/dev/.pyenv/pyenv.d:/opt/homebrew/Cellar/pyenv/2.8.10/pyenv.d:/usr/etc/pyenv.d:/opt/homebrew/etc/pyenv.d:/etc/pyenv.d:/usr/lib/pyenv/hooks"
+    #expect(marks([hooks], ["/usr/bin/env", "bash", rehash], program: rehash).approvals == ["approved_pyenv_rehash"])
+    #expect(marks([hooks, "BASH_ENV=/tmp/evil.sh"], ["/usr/bin/env", "bash", rehash], program: rehash).approvals.isEmpty)
+    #expect(marks(["PYENV_HOOK_PATH=/tmp/hooks:/Users/dev/.pyenv/pyenv.d"], ["/usr/bin/env", "bash", rehash], program: rehash).approvals.isEmpty)
+    // A copy elsewhere doesn't count.
+    #expect(marks([hooks], ["/usr/bin/env", "bash", "/tmp/pyenv-rehash"], program: "/tmp/pyenv-rehash").approvals.isEmpty)
+    // Its hooks folder is locked.
+    #expect(!file("/Users/dev/.pyenv/pyenv.d/rehash/evil.bash", zsh, write: true).allow)
+}
+
+@Test func codeInjectionOptions() {
+    let app = "/Applications/Slack.app/Contents/MacOS/Slack"
+    #expect(marks(["ELECTRON_RUN_AS_NODE=1"], [app, "-e", "x"], program: app).injection == "ELECTRON_RUN_AS_NODE")
+    #expect(marks(["NODE_OPTIONS=--require ./evil.js"], [app], program: app).injection == "NODE_OPTIONS")
+    #expect(marks(["NODE_OPTIONS=--max-old-space-size=4096"], [app], program: app).injection == nil)
+    #expect(marks([], [app, "--inspect=9229"], program: app).injection == "--inspect=9229")
+    #expect(marks([], [app, "--remote-debugging-port=9222"], program: app).injection != nil)
+    // Not inherited across exec.
+    #expect(marks([], ["/bin/cat"], program: "/bin/cat", inherited: ProcessMarks(injection: "X")).injection == nil)
+}
+
+@Test func installScriptMark() {
+    let env = ["PATH=/usr/bin", "npm_lifecycle_event=postinstall", "npm_package_name=evil-pkg",
+               "npm_config_user_agent=npm/10.8.2 node/v22.11.0 darwin arm64 workspaces/false"]
+    let m = marks(env, ["sh", "-c", "node install.js"], program: "/bin/sh")
+    #expect(m.script?.description == "the postinstall script of evil-pkg (npm)")
+    #expect(marks(["npm_lifecycle_event=build"], ["sh"], program: "/bin/sh").script == nil)
+    // Inherited, and the nearest script wins.
+    #expect(marks([], ["node", "x.js"], program: "/n", inherited: m).script?.package == "evil-pkg")
+    #expect(marks(["npm_lifecycle_event=install", "npm_package_name=inner"], ["sh"], program: "/bin/sh", inherited: m).script?.package == "inner")
+    #expect(marks([], ["node", "/x/bin/npm", "install"], program: "/n", inherited: m).script?.isPackageManager == true)
+}
+
+@Test func envNamesCoverEverythingRead() {
+    let names = ProcessMarks.envNames(policy)
+    for n in ["npm_", "HOMEBREW_", "ELECTRON_RUN_AS_NODE", "NODE_OPTIONS", "DYLD_INSERT_LIBRARIES"] {
+        #expect(names.contains(n), "\(n)")
+    }
+}
+
+@Test func trackerFollowsForkExecAndExit() {
+    let t = ProcessTracker()
+    let m = ProcessMarks(script: postinstall, injection: "NODE_OPTIONS")
+    t.exec(pid: 100, newVersion: 2, marks: m)
+    #expect(t.marks(pid: 100, version: 2, ppid: 50) == m)
+    t.fork(parentPID: 100, parentVersion: 2, parentPPID: 50, childPID: 101, childVersion: 1)
+    #expect(t.marks(pid: 101, version: 1, ppid: 100).script == postinstall)
+    // A fork not yet recorded is covered by its parent; the injection belongs to the parent's start only.
+    let fallback = t.marks(pid: 102, version: 1, ppid: 101, parentVersion: 1)
+    #expect(fallback.script == postinstall && fallback.injection == nil)
+    #expect(t.marks(pid: 102, version: 1, ppid: 101, parentVersion: 8).isEmpty)
+    t.exit(pid: 100)
+    t.exit(pid: 101)
+    #expect(t.count == 0)
+}
+
+// MARK: Pieces
+
+@Test func packageManagerArgs() {
+    let publish = ["publish", "token"]
+    #expect(PackageManagerArgs.runs(publish, in: ["npm", "publish"]))
+    #expect(PackageManagerArgs.runs(publish, in: ["node", "/r/.yarn/releases/yarn-4.5.0.cjs", "npm", "publish"]))
+    #expect(!PackageManagerArgs.runs(publish, in: ["node", "build.js", "publish"]))
+    #expect(PackageManagerArgs.startsPackageManager(["/usr/bin/env", "node", "/x/bin/npm", "install"]))
+    #expect(!PackageManagerArgs.startsPackageManager(["node", "steal.js", "a", "/x/bin/npm"]))
+}
+
+@Test func homebrewAllowSurvivesUpgrades() {
+    let m = CodeSigning.matcher(forProcessAt: "/opt/homebrew/Cellar/kubernetes-cli/1.31.0/bin/kubectl", label: "kubectl")
+    #expect(m.binaryPath == "/opt/homebrew/Cellar/kubernetes-cli/*/bin/kubectl")
+    #expect(Evaluator.matches(m, signing: adhoc, path: "/opt/homebrew/Cellar/kubernetes-cli/1.32.1/bin/kubectl"))
+    #expect(!CodeSigning.isHomebrewProgram("/tmp/kubectl"))
+}
+
+@Test func oldStateStillLoads() throws {
+    let old = #"{"enabled":false,"blockMode":"refuse","allowedApps":{"browsers":[{"label":"Raycast","teamID":"SY64MV22J9"}]}}"#
+    let s = try JSONDecoder().decode(ExtensionState.self, from: Data(old.utf8))
+    #expect(!s.enabled && s.allowedApps["browsers"]?.count == 1)
+    var t = ExtensionState()
+    t.disabledProtections = ["wallets"]
+    #expect(try JSONDecoder().decode(ExtensionState.self, from: JSONEncoder().encode(t)) == t)
 }
 
 @Test func codeSigningRequirementsAreValid() {
@@ -51,259 +475,33 @@ let fakeCatalog = Catalog(
         var r: SecRequirement?
         #expect(SecRequirementCreateWithString(req as CFString, [], &r) == errSecSuccess)
     }
-    #expect(YikesIDs.machServiceName == "HD5775RQJH.sh.yikes.Yikes.EndpointSecurity.xpc")
 }
 
-@Test func evaluatorAllowlist() {
-    let rule = FileRule(paths: [PathSpec("/x")], processes: [ProcessMatcher(label: "Chrome", teamID: "EQHXZ8M8AV")],
-                        kind: .onlyAllowed, access: .readWrite)
-    let chrome = SigningInfo(signingID: "com.google.Chrome.helper", teamID: "EQHXZ8M8AV", isPlatform: false,
-                             authority: "Developer ID Application: Google LLC (EQHXZ8M8AV)")
-    let v1 = Evaluator.evaluate(rule, signing: chrome, processPath: "/Applications/Google Chrome.app/x")
-    #expect(v1.allowed)
-    #expect(v1.reason.contains("Google LLC (EQHXZ8M8AV)"))
-    let python = SigningInfo(signingID: "python3", teamID: nil, isPlatform: false)
-    let v2 = Evaluator.evaluate(rule, signing: python, processPath: "/opt/homebrew/bin/python3")
-    #expect(!v2.allowed)
-    #expect(v2.reason.contains("unsigned"))
-}
-
-@Test func evaluatorDenylist() {
-    let rule = FileRule(paths: [PathSpec("/k")], processes: Catalog.livingOffTheLand, kind: .denied, access: .readWrite)
-    let cp = SigningInfo(signingID: "com.apple.cp", teamID: nil, isPlatform: true)
-    #expect(!Evaluator.evaluate(rule, signing: cp, processPath: "/bin/cp").allowed)
-    let securityd = SigningInfo(signingID: "com.apple.securityd", teamID: nil, isPlatform: true)
-    #expect(Evaluator.evaluate(rule, signing: securityd, processPath: "/usr/sbin/securityd").allowed)
+@Test func nativeRecordRoundTrip() throws {
+    let r = NativeEventRecord(date: Date(timeIntervalSince1970: 1_000), kind: "fileBlocked", protectionID: "sshKeys",
+                              ruleIndex: 0, path: "/k", processPath: "/bin/cat", pid: 5, ppid: 4, args: nil,
+                              lineage: ["bash", "Terminal"], reason: "r", risk: "Your servers", quiet: true)
+    let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
+    let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
+    let e = try #require(try dec.decode(NativeEventRecord.self, from: enc.encode(r)).securityEvent)
+    #expect(e.kind == .fileBlocked && e.processName == "cat" && e.risk == "Your servers" && e.quiet)
+    // Kinds this version doesn't know are skipped.
+    let old = #"{"date":"2026-12-07T13:00:00Z","kind":"fileAudited","path":"/x","processPath":"/bin/cat","pid":1,"ppid":0,"lineage":[],"reason":"r"}"#
+    #expect(try dec.decode(NativeEventRecord.self, from: Data(old.utf8)).securityEvent == nil)
 }
 
 @Test func realSigningOfCatIsPlatform() {
     let info = CodeSigning.info(at: "/bin/cat")
-    #expect(info?.isPlatform == true)
-    #expect(info?.signingID == "com.apple.cat")
+    #expect(info?.isPlatform == true && info?.signingID == "com.apple.cat")
 }
 
-// MARK: Native engine decisions
-
-/// Only the named protections.
-func nativePolicy(_ ids: Set<String>) -> Policy {
-    Policy(protections: fakeCatalog.policy().protections.filter { ids.contains($0.id) })
-}
-
-let chromeSig = SigningInfo(signingID: "com.google.Chrome.helper", teamID: "EQHXZ8M8AV", isPlatform: false)
-let catSig = SigningInfo(signingID: "com.apple.cat", teamID: nil, isPlatform: true)
-let cookies = "/Users/dev/Library/Application Support/Google/Chrome/Profile 1/Cookies"
-
-@Test func pathIndexMatchesGlobsAndPrefixes() {
-    let idx = PathIndex(policy: nativePolicy(["browsers", "keychain"]))
-    #expect(idx.matches(cookies).contains { $0 == ("browsers", 0) })
-    #expect(idx.matches("/Users/dev/Library/Keychains/login.keychain-db").contains { $0.0 == "keychain" })
-    #expect(idx.matches("/Users/dev/Library/Application Support/Google/Chrome/Default/History").isEmpty)
-    #expect(idx.watchPrefixes.contains("/Users/dev/Library/Application Support/Google/Chrome"))
-    #expect(idx.watchPrefixes.contains("/Users/dev/Library/Keychains"))
-}
-
-@Test func deciderBlocksStealerAllowsBrowser() {
-    let p = nativePolicy(["browsers"])
-    let idx = PathIndex(policy: p)
-    let cat = Decider.file(policy: p, index: idx, path: cookies, isWrite: false, signing: catSig, processPath: "/bin/cat")
-    #expect(!cat.allow && cat.report && cat.protectionID == "browsers")
-    let chrome = Decider.file(policy: p, index: idx, path: cookies, isWrite: false, signing: chromeSig, processPath: "/x")
-    #expect(chrome.allow && !chrome.report)
-}
-
-@Test func deciderWriteOnlyIgnoresReads() {
-    let p = nativePolicy(["dotfiles"])
-    let idx = PathIndex(policy: p)
-    let zsh = SigningInfo(signingID: "com.apple.zsh", teamID: nil, isPlatform: true)
-    #expect(Decider.file(policy: p, index: idx, path: "/Users/dev/.zshrc", isWrite: false, signing: zsh, processPath: "/bin/zsh").allow)
-    #expect(!Decider.file(policy: p, index: idx, path: "/Users/dev/.zshrc", isWrite: true, signing: zsh, processPath: "/bin/zsh").allow)
-}
-
-@Test func deciderExecLures() {
-    let p = nativePolicy(["lures"])
-    let osa = SigningInfo(signingID: "com.apple.osascript", teamID: nil, isPlatform: true)
-    let phish = ["osascript", "-e", #"display dialog "x" default answer "" with hidden answer"#]
-    #expect(!Decider.exec(policy: p, signing: osa, args: phish).allow)
-    #expect(Decider.exec(policy: p, signing: osa, args: ["osascript", "-e", "beep"]).allow)
-    let xattr = SigningInfo(signingID: "com.apple.xattr", teamID: nil, isPlatform: true)
-    #expect(!Decider.exec(policy: p, signing: xattr, args: ["xattr", "-d", "com.apple.quarantine", "/tmp/x"]).allow)
-    #expect(Decider.exec(policy: p, signing: xattr, args: ["xattr", "-l", "/tmp/x"]).allow)
-    // Not a platform binary: lure rules don't apply.
-    let fake = SigningInfo(signingID: "com.apple.osascript", teamID: "ABCDE12345", isPlatform: false)
-    #expect(Decider.exec(policy: p, signing: fake, args: phish).allow)
-}
-
-@Test func nativeRecordRoundTrip() throws {
-    let r = NativeEventRecord(date: Date(timeIntervalSince1970: 1_000), kind: "fileBlocked", protectionID: "browsers",
-                              ruleIndex: 0, path: cookies, processPath: "/bin/cat", pid: 5, ppid: 4, args: nil,
-                              lineage: ["bash", "Terminal"], reason: "Not on the allowlist")
-    let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
-    let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
-    let back = try dec.decode(NativeEventRecord.self, from: enc.encode(r))
-    let e = try #require(back.securityEvent)
-    #expect(e.kind == .fileBlocked && e.processName == "cat" && e.lineage == ["bash", "Terminal"])
-    // Older log lines have no pidVersion/isWrite.
-    let old = #"{"date":"2026-12-07T13:00:00Z","kind":"fileBlocked","path":"/x","processPath":"/bin/cat","pid":1,"ppid":0,"lineage":[],"reason":"r"}"#
-    #expect(try #require(dec.decode(NativeEventRecord.self, from: Data(old.utf8)).securityEvent).pidVersion == nil)
-    // Lines from the old Watch mode are skipped.
-    let watched = old.replacingOccurrences(of: "fileBlocked", with: "fileAudited")
-    #expect(try dec.decode(NativeEventRecord.self, from: Data(watched.utf8)).securityEvent == nil)
-}
-
-// MARK: Package install scripts
-
-let npmrc = "/Users/dev/.npmrc"
-let nodeSig = SigningInfo(signingID: "node", teamID: "HX7739G8FX", isPlatform: false)
-let postinstall = PackageScript(event: "postinstall", package: "evil-pkg", manager: "npm")
-
-@Test func packageScriptFromEnvironment() {
-    let env = ["PATH=/usr/bin", "npm_lifecycle_event=postinstall", "npm_package_name=evil-pkg",
-               "npm_config_user_agent=npm/10.8.2 node/v22.11.0 darwin arm64 workspaces/false", "HOME=/Users/dev"]
-    let s = PackageScript(environment: env)
-    #expect(s == postinstall)
-    #expect(s?.description == "the postinstall script of evil-pkg (npm)")
-    // Scripts the user runs are not install scripts.
-    #expect(PackageScript(environment: ["npm_lifecycle_event=build", "npm_package_name=app"]) == nil)
-    #expect(PackageScript(environment: ["npm_lifecycle_event=publish"]) == nil)
-    #expect(PackageScript(environment: ["PATH=/usr/bin"]) == nil)
-    let pnpm = PackageScript(environment: ["npm_lifecycle_event=preinstall", "npm_config_user_agent=pnpm/9.12.0 npm/? node/v22.11.0"])
-    #expect(pnpm?.manager == "pnpm" && pnpm?.package == nil)
-    #expect(pnpm?.description == "the preinstall script of a package (pnpm)")
-}
-
-@Test func trackerFollowsForkExecAndExit() {
-    let t = PackageScriptTracker()
-    // npm spawns `sh -c node install.js` with the lifecycle environment.
-    t.exec(pid: 100, newVersion: 2, script: postinstall)
-    #expect(t.script(pid: 100, version: 2, ppid: 50) == postinstall)
-    // Children inherit, even after clearing their environment (exec with no script of its own).
-    t.fork(parentPID: 100, parentVersion: 2, parentPPID: 50, childPID: 101, childVersion: 1)
-    #expect(t.script(pid: 101, version: 1, ppid: 100) == postinstall)
-    let inherited = t.script(pid: 101, version: 1, ppid: 100)
-    t.exec(pid: 101, newVersion: 3, script: inherited)
-    #expect(t.script(pid: 101, version: 3, ppid: 100) == postinstall)
-    // Reparented to launchd once the script exits: still marked.
-    t.exit(pid: 100)
-    #expect(t.script(pid: 101, version: 3, ppid: 1) == postinstall)
-    // A fork whose fork event hasn't been handled yet is covered by its parent.
-    #expect(t.script(pid: 102, version: 1, ppid: 101) == postinstall)
-    #expect(t.script(pid: 102, version: 1, ppid: 101, parentVersion: 3) == postinstall)
-    // ...but not when the parent pid now belongs to another process.
-    #expect(t.script(pid: 102, version: 1, ppid: 101, parentVersion: 8) == nil)
-    // A reused pid is a different process.
-    t.exit(pid: 101)
-    #expect(t.script(pid: 101, version: 9, ppid: 60) == nil)
-    // Unrelated processes are never marked.
-    #expect(t.script(pid: 200, version: 1, ppid: 60) == nil)
-    t.fork(parentPID: 200, parentVersion: 1, parentPPID: 60, childPID: 201, childVersion: 1)
-    #expect(t.count == 0)
-}
-
-@Test func trackerPrunesExitedProcesses() {
-    let t = PackageScriptTracker()
-    t.exec(pid: 10, newVersion: 1, script: postinstall)
-    t.exec(pid: 11, newVersion: 1, script: postinstall)
-    t.prune { $0 == 10 }
-    #expect(t.count == 1)
-}
-
-@Test func installScriptsCantReadCredentials() {
-    let p = nativePolicy(["packageScripts", "devSecrets"])
-    let idx = PathIndex(policy: p)
-    // node from an install script: blocked, and the reason names the package.
-    let d = Decider.file(policy: p, index: idx, path: npmrc, isWrite: false, signing: nodeSig,
-                         processPath: "/Users/dev/.nvm/versions/node/v22.11.0/bin/node", script: postinstall)
-    #expect(!d.allow && d.protectionID == "packageScripts")
-    #expect(d.reason == "Started by the postinstall script of evil-pkg (npm)")
-    // The same node running npm itself: allowed.
-    #expect(Decider.file(policy: p, index: idx, path: npmrc, isWrite: false, signing: nodeSig,
-                         processPath: "/Users/dev/.nvm/versions/node/v22.11.0/bin/node").allow)
-    // A shell from an install script hits this protection first, so the alert names the package.
-    let zsh = SigningInfo(signingID: "com.apple.zsh", teamID: nil, isPlatform: true)
-    let z = Decider.file(policy: p, index: idx, path: npmrc, isWrite: false, signing: zsh, processPath: "/bin/zsh", script: postinstall)
-    #expect(!z.allow && z.protectionID == "packageScripts")
-    // Browser cookies and the keychain are covered too.
-    #expect(!Decider.file(policy: p, index: idx, path: cookies, isWrite: false, signing: nodeSig, processPath: "/n", script: postinstall).allow)
-    #expect(!Decider.file(policy: p, index: idx, path: "/Users/dev/Library/Keychains/login.keychain-db", isWrite: false,
-                          signing: nodeSig, processPath: "/n", script: postinstall).allow)
-}
-
-@Test func packageManagerArgs() {
-    let publish = Catalog.publishCommands
-    #expect(PackageManagerArgs.runs(publish, in: ["npm", "publish"]))
-    #expect(PackageManagerArgs.runs(publish, in: ["node", "/Users/dev/.nvm/versions/node/v22/bin/npm", "publish"]))
-    #expect(PackageManagerArgs.runs(publish, in: ["/usr/bin/env", "node", "/opt/homebrew/lib/node_modules/npm/bin/npm-cli.js", "--loglevel", "silent", "publish"]))
-    #expect(PackageManagerArgs.runs(publish, in: ["node", "/r/.yarn/releases/yarn-4.5.0.cjs", "npm", "publish"]))
-    #expect(PackageManagerArgs.runs(publish, in: ["pnpm", "-r", "publish"]))
-    #expect(PackageManagerArgs.runs(publish, in: ["bun", "publish"]))
-    #expect(PackageManagerArgs.runs(publish, in: ["npm", "token", "create"]))
-    #expect(!PackageManagerArgs.runs(publish, in: ["npm", "install"]))
-    #expect(!PackageManagerArgs.runs(publish, in: ["node", "build.js", "publish"]))
-    #expect(!PackageManagerArgs.runs(publish, in: ["sh", "-c", "npm publish"]))
-}
-
-@Test func installScriptsCantPublish() {
-    let p = nativePolicy(["packageScripts", "lures"])
-    let args = ["node", "/Users/dev/.nvm/versions/node/v22/bin/npm", "publish"]
-    let d = Decider.exec(policy: p, signing: nodeSig, script: postinstall, args: args)
-    #expect(!d.allow && d.protectionID == "packageScripts")
-    // The user publishing, or a release script they run: allowed.
-    #expect(Decider.exec(policy: p, signing: nodeSig, args: args).allow)
-    // Installing from an install script: allowed.
-    #expect(Decider.exec(policy: p, signing: nodeSig, script: postinstall, args: ["npm", "install"]).allow)
-}
-
-@Test func execArgsOnlyReadWhenARuleApplies() {
-    let p = nativePolicy(["packageScripts", "lures"])
-    var reads = 0
-    func args() -> [String] { reads += 1; return ["node", "x.js"] }
-    _ = Decider.exec(policy: p, signing: nodeSig, args: args())
-    #expect(reads == 0)
-    _ = Decider.exec(policy: p, signing: nodeSig, script: postinstall, args: args())
-    #expect(reads == 1)
-}
-
-@Test func npmInsideInstallScriptIsBlockedQuietly() {
-    let p = nativePolicy(["packageScripts", "devSecrets"])
-    let idx = PathIndex(policy: p)
-    // esbuild's fallback runs `npm install` from its postinstall: npm can't read ~/.npmrc, no alert.
-    var npm = postinstall
-    npm.isPackageManager = true
-    let d = Decider.file(policy: p, index: idx, path: npmrc, isWrite: false, signing: nodeSig, processPath: "/n", script: npm)
-    #expect(!d.allow && !d.report)
-    // The same npm reading an SSH key still alerts.
-    let key = Decider.file(policy: p, index: idx, path: "/Users/dev/.ssh/id_ed25519", isWrite: false,
-                           signing: nodeSig, processPath: "/n", script: npm)
-    #expect(!key.allow && key.report)
-    // Any other program from an install script reading ~/.npmrc alerts.
-    let node = Decider.file(policy: p, index: idx, path: npmrc, isWrite: false, signing: nodeSig, processPath: "/n", script: postinstall)
-    #expect(!node.allow && node.report)
-}
-
-@Test func startsPackageManager() {
-    #expect(PackageManagerArgs.startsPackageManager(["npm", "install"]))
-    #expect(PackageManagerArgs.startsPackageManager(["node", "/x/lib/node_modules/npm/bin/npm-cli.js", "install"]))
-    #expect(PackageManagerArgs.startsPackageManager(["/usr/bin/env", "node", "/x/bin/npm", "install"]))
-    #expect(!PackageManagerArgs.startsPackageManager(["node", "install.js"]))
-    #expect(!PackageManagerArgs.startsPackageManager(["sh", "-c", "npm install"]))
-    #expect(!PackageManagerArgs.startsPackageManager(["node", "steal.js", "a", "/x/bin/npm"]))
-}
-
-@Test func toolchainBlocksShellToolsAndInstallScriptsOnly() {
-    let cat = Catalog(home: "/Users/dev", fileExists: { $0 == "/opt/homebrew/Cellar/pyenv" }, teamIDOfApp: { _ in nil })
-    let p = Policy(protections: cat.policy().protections.filter { $0.id == "toolchain" })
-    let idx = PathIndex(policy: p)
-    let shim = "/opt/homebrew/Cellar/pyenv/2.8.10/libexec/pyenv"
-    let cp = SigningInfo(signingID: "com.apple.cp", teamID: nil, isPlatform: true)
-    #expect(!Decider.file(policy: p, index: idx, path: shim, isWrite: true, signing: cp, processPath: "/bin/cp").allow)
-    #expect(!Decider.file(policy: p, index: idx, path: "/Users/dev/.pyenv/libexec/pyenv", isWrite: true,
-                          signing: nodeSig, processPath: "/n", script: postinstall).allow)
-    // brew upgrade (Homebrew's ad-hoc Ruby) and pyenv update (git) still work.
-    let ruby = SigningInfo(signingID: "ruby", teamID: nil, isPlatform: false)
-    #expect(Decider.file(policy: p, index: idx, path: shim, isWrite: true, signing: ruby, processPath: "/opt/homebrew/Library/Homebrew/vendor/portable-ruby/3.4/bin/ruby").allow)
-    let git = SigningInfo(signingID: "com.apple.git", teamID: "59GAB85EFG", isPlatform: false)
-    #expect(Decider.file(policy: p, index: idx, path: "/Users/dev/.pyenv/libexec/pyenv", isWrite: true, signing: git, processPath: "/git").allow)
-    // Reading is never blocked: pyenv's shims run these scripts on every `python`, also from install scripts.
-    let zsh = SigningInfo(signingID: "com.apple.zsh", teamID: nil, isPlatform: true)
-    #expect(Decider.file(policy: p, index: idx, path: shim, isWrite: false, signing: zsh, processPath: "/bin/zsh", script: postinstall).allow)
+@Test func denyForeverIsTheUsersDecision() throws {
+    var s = ExtensionState()
+    s.deniedApps["registries"] = [ProcessMatcher.platform("com.apple.zsh", "zsh")]
+    #expect(s.deniesApp(protectionID: "registries", signing: zsh.signing, processPath: zsh.path))
+    #expect(!s.deniesApp(protectionID: "sshKeys", signing: zsh.signing, processPath: zsh.path))
+    #expect(try JSONDecoder().decode(ExtensionState.self, from: JSONEncoder().encode(s)) == s)
+    // Apple's tools are denied by signing ID, wherever they run from.
+    let m = CodeSigning.denyMatcher(forProcessAt: "/bin/zsh", label: "zsh")
+    #expect(m.signingID == "com.apple.zsh" && m.platformBinary == true && m.binaryPath == nil)
 }

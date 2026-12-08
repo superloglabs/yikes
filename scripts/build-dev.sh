@@ -35,6 +35,7 @@ check_profile "$APP_PROFILE" "$APP_ID" "com.apple.developer.system-extension.ins
 check_profile "$EXT_PROFILE" "$EXT_ID" "com.apple.developer.endpoint-security.client"
 
 # --- Build ------------------------------------------------------------------
+scripts/generate-rules.rb
 swift build -c release --product Yikes
 swift build -c release --product YikesExtension
 BIN="$(swift build -c release --show-bin-path)"

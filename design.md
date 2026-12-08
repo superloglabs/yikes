@@ -23,26 +23,27 @@ Big companies have expensive solutions to protect devices, but there seems to be
 
 Yikes is two programs:
 
-- **Yikes.app**: a menu bar app. It shows status, alerts and history, and sends commands to the extension.
+- **Yikes.app**: It shows status, alerts and history, and sends commands to the extension.
 - **Yikes Endpoint Security extension**: a system extension inside the app bundle. It runs as root, sees file and process events through Apple's Endpoint Security API, and allows or refuses each one.
 
 The rules are built in. The user can only:
 
-1. turn protection on or off,
-2. permanently allow a developer-signed app for a protection ("Always allow"),
+1. turn all or some rules on or off,
+2. permanently allow an app to break the rule ("Always allow"),
 3. let one running process through until it quits ("Allow this process").
 
-Every rule blocks. There is no "record only" mode. A refused file access fails with `Operation not permitted` (EPERM). A refused exec is killed before the new program starts. Every refusal is written to the event log and shown as an alert, except the one quiet case described under [Package install scripts](#2-package-install-scripts).
+Every rule blocks. By default a failing rule pauses execution (there are two options for that). Every refusal is written to the event log and shown, except [quiet refusals](#quiet-refusals).
 
-### Where the rules come from
+### Rules and user decisions
 
-`Sources/YikesCore/Catalog.swift` builds the rules for one home folder. The extension builds them for every user folder in `/Users` that has a `Library` folder and merges the results. It rebuilds them:
+These are two separate parts:
 
-- at start,
-- when the app changes state (on/off, allowed apps),
-- every 5 minutes, to pick up new users and newly installed browsers and editors.
+- **Rules** are fixed and listed in one file, [`rules.yaml`](rules.yaml), with a comment on why each exists. It is the file to read, discuss and show users; each protected path has a `risk` line (what an attacker gets) and each protection a `why`, both shown in the app. `scripts/generate-rules.rb` embeds it into the app and the extension (`Sources/YikesCore/RulesJSON.swift`); a test fails if the two differ. Nothing about the rules depends on what is installed. The only rule state is on/off: a master switch and one switch per protection.
+- **User decisions** are stored per Mac: apps allowed to break a protection's rules, and processes allowed until they quit. The extension checks them after a rule refuses something. They never change the rules.
 
-Decisions are made by `Sources/YikesCore/Decider.swift` and `Evaluator.swift`. These are pure functions over the rules, so they are unit tested without the kernel.
+Rule paths starting with `~/` mean "in every user's home folder". The extension lists the home folders in `/Users` once when it starts. It needs real folder names because Endpoint Security only delivers events for the folders Yikes asks for. A user account created later is covered after the next restart.
+
+When a switch changes, the extension takes the protections that are on and indexes their paths.
 
 ### Recognising programs
 
@@ -53,44 +54,56 @@ Programs are identified by code signature, not by path or name. A rule lists pro
 - **platform binary**: signed by Apple as part of macOS;
 - **binary path**: a last resort for programs with only an ad-hoc signature.
 
-Apple's shell tools are matched as "platform binary + signing ID". A copy of `/bin/cat` re-signed by someone else does not match.
+### Default deny
+
+Every protection that guards files is default deny: only the programs on its list may touch the files, plus the apps the user allowed.
+Apple's own programs are on a list only by name (signing ID), like any other program. Time Machine is on every list. A program goes on a list only after checking it can't be made to run outside code: no `disable-library-validation`, `allow-dyld-environment-variables` or `get-task-allow` entitlement (a test checks this).
+
+### No allowances
+
+Two kinds of process get no allowances at all, neither the built-in lists nor the user's decisions:
+
+- **Install scripts** (see [Package install scripts](#2-package-install-scripts)).
+- **Processes started with a code-injection option**: the environment variables `ELECTRON_RUN_AS_NODE`, `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`, `DYLD_FRAMEWORK_PATH`, `NODE_OPTIONS` when it loads code (`--require`, `--import`, `--loader`, `--inspect`; a memory limit is fine), or the arguments `--inspect…`, `--remote-debugging-port…`. These make an allowed program run someone else's code, e.g. `ELECTRON_RUN_AS_NODE=1 /Applications/Slack.app/Contents/MacOS/Slack -e "…"` runs any JavaScript as Slack. Yikes sees them when the process starts, including when started through `open --env`.
+
+### Quiet refusals
+
+Some refusals are expected and harmless, and asking would be worse: a question pauses the program. These are refused without an alert or a question, and only kept in history:
+
+- a shell (`zsh`, `bash`, `sh`, `dash`) reading `~/.npmrc`: nvm checks the file from your shell on every new shell;
+- npm reading `~/.npmrc` from an install script (see [Package install scripts](#2-package-install-scripts));
+- Spotlight (`mds`, `mdworker_shared`) opening browser or wallet files to index them.
 
 ### Rule types
 
-Each protection has one or more rules. A rule has a list of paths, an access type (read and write, or write only) and one of three kinds:
+Each protection has one or more rules. A rule has a list of paths, an access type (read and write, or write only) and one of two kinds:
 
 | Kind | Meaning |
 |---|---|
 | Only allowed | Only the listed programs may access the paths. Everything else is refused. |
-| Denied | The listed programs may not access the paths. Everything else is allowed. |
-| Denied to install scripts | Any process started by a package install script may not access the paths, whatever program it is. |
+| Denied to install scripts | Any process started by a package install script may not access the paths, whatever program it is. User decisions never override this. |
 
-Paths are absolute, may contain `*` within one path component, and may cover everything under a folder. Dotfiles are also listed under their symlink target, because Endpoint Security reports resolved paths.
+Paths are absolute or start with `~/`, may contain `*` within one path component, and may cover everything under a folder. When the extension indexes a path outside `~/Library`, it also adds the path's symlink target, because Endpoint Security reports resolved paths (e.g. a `.zshrc` that links into a dotfiles repo).
 
 Protections can also have **exec rules**: conditions on a program's arguments, checked when it is about to start.
-
-### The "shell tools" list
-
-Several protections deny a fixed list of Apple programs that stealer scripts use to read, pack and send files. These are on every Mac, so a pasted script can always count on them:
-
-`cp`, `mv`, `cat`, `ditto`, `zip`, `tar`, `sqlite3`, `curl`, `base64`, `openssl`, `scp`, `rsync`, `perl`, `xxd`, `hdiutil`, `dd`, `nc`, `osascript`, `zsh`, `bash`, `sh`, `dash`, `head`, `strings`, `find`.
-
-The shells are on the list because a shell can read a file with no other program, e.g. `t=$(<~/.npmrc)`. Without them, a script could get around the list by changing one line.
 
 ---
 
 ## Protections
 
-| # | Protection | Watches | Blocks |
+| # | Protection | Files | Allowed besides Time Machine and the user's allowed apps |
 |---|---|---|---|
-| 1 | Pasted install lures | Program starts | Fake password dialogs, base64-decoded payloads, quarantine removal |
-| 2 | Package install scripts | Credentials, browser data; program starts | Any read by an npm/pnpm/yarn/bun install script; publishing from one |
-| 3 | Browser sessions & passwords | Cookies, saved logins, wallet extensions | Anything except the browser itself and Time Machine |
-| 4 | Keychain files | `~/Library/Keychains` | The shell tools |
-| 5 | SSH keys & cloud credentials | SSH private keys, cloud and registry credentials | The shell tools |
-| 6 | Crypto wallets | Desktop wallet folders | The shell tools |
-| 7 | Shell & git config | Writes to shell, git and SSH config | Anything except editors |
-| 8 | Toolchain shims | Writes to pyenv's scripts | The shell tools and install scripts |
+| 1 | Pasted install lures | – (program starts) | – |
+| 2 | Package install scripts | Everything 3–11 protect; program starts | Nothing: no built-in program and no user decision applies |
+| 3 | Browser sessions & passwords | Cookies, saved logins, wallet extensions | The browser itself |
+| 4 | Keychain files | `~/Library/Keychains` | Named Apple programs (`securityd`, `secd`, `security`, Keychain Access, …) and any notarized third-party app |
+| 5 | SSH keys | `~/.ssh/id_*` | `ssh`, `ssh-add`, `ssh-agent` |
+| 6 | Cloud credentials | AWS, Google Cloud, Azure | Nothing |
+| 7 | Containers | Kubernetes, Docker | Docker |
+| 8 | Git & package registries | git, GitHub, npm, PyPI credentials | Command Line Tools `git`, `gh` |
+| 9 | Crypto wallets | Desktop wallet folders | Nothing |
+| 10 | Shell & git config | Shell, git and SSH config (writes only) | Nothing: every write asks |
+| 11 | Toolchain | Homebrew and pyenv (writes only) | Processes started by an approved `brew` or `pyenv` command |
 
 The order matters. When several protections cover the same file, the first one that refuses gives the reason shown in the alert. "Package install scripts" comes before the other credential protections so the alert names the package.
 
@@ -99,10 +112,7 @@ The order matters. When several protections cover the same file, the first one t
 Exec rules that only apply to Apple's own binaries:
 
 - **`osascript`** whose arguments contain `hidden answer`, or `display dialog` together with `password`. Message: "Blocked a script asking for your password".
-- **`sh`, `zsh`, `bash`, `dash`** whose arguments contain `hidden answer`, `com.apple.quarantine`, `base64 -d`, `base64 -D`, `base64 --decode` or `base64 -di`. Message: "This command decodes a hidden payload or disables Gatekeeper". This covers `curl … | base64 -d | sh` style commands when they are passed to a shell with `-c`.
-- **`xattr`** with `-d com.apple.quarantine`, or with `-c` (clear all attributes). Message: "Removing quarantine disables Gatekeeper checks for this file".
-
-These rules match the command text only. They don't look at the file the command acts on.
+- **`xattr`** with `-d com.apple.quarantine`, or with `-c` (clear all attributes), and only when the file actually has the quarantine flag. Message: "Removing quarantine disables Gatekeeper checks for this file". pnpm and some MCP launchers remove the flag from files that don't have it, as a precaution, many times a day.
 
 ### 2. Package install scripts
 
@@ -124,9 +134,10 @@ The mark records:
 
 **What marked processes can't do:**
 
-- Read or write SSH private keys, cloud and registry credentials, `~/.npmrc`, `~/Library/Keychains`, wallet folders, or browser cookies, logins and wallet extensions. The full path list is the union of protections 3–6.
-- Write to pyenv's scripts (protection 8).
+- Touch anything protections 3–11 protect, even through a program those protections allow. Otherwise allowing `node` for your own work would let every package's script read the same files, and a script could run `git credential fill` to make the allowed `git` print a stored password. The access is refused without a question.
 - Run npm, pnpm, yarn or bun with any of these commands: `publish`, `unpublish`, `deprecate`, `dist-tag`, `owner`, `access`, `token`, `adduser`, `add-user`, `login`. This works however the package manager is started: `npm publish`, `node …/npm-cli.js publish`, `/usr/bin/env node …/bin/npm publish`, `node .yarn/releases/yarn-4.x.cjs npm publish`, `bun publish`. The command can appear anywhere after the package manager, so flags like `--loglevel silent` can't hide it.
+
+Blocking publishing is needed even with the token file locked: once you allow `npm` to read it, a script could run `npm publish` and npm would use the token itself.
 
 The alert's "Why" says e.g. "Started by the postinstall script of evil-pkg (npm)".
 
@@ -143,63 +154,109 @@ npm handles an unreadable config file by ignoring it, so public-registry install
 - On exec, it reads only the environment variables that start with `npm_`, decides the mark for the new program, records it, and then answers. File events from the new program therefore already see the mark.
 - Processes are identified by pid plus pid version, so a reused pid isn't mistaken for an old process.
 - If a file event arrives from a fork that hasn't been recorded yet, the parent's mark is used. The parent's pid version is checked when macOS provides it.
-- Entries are removed on exit. Every 5 minutes, entries for processes that no longer exist are dropped.
+- Entries are removed when the process exits.
 - Tracking runs even while protection is off, so processes started before it was switched on are still known.
 
 ### 3. Browser sessions & passwords
 
-For each installed browser (Chrome, Brave, Edge, Arc, Vivaldi, Firefox), only that browser (matched by its team ID) and Time Machine may read or write:
+For each browser (Chrome, Brave, Edge, Arc, Vivaldi, Firefox), only that browser (matched by its team ID) and Time Machine may read or write:
 
 - Chromium browsers: `Cookies`, `Login Data`, `Web Data`, `Network/Cookies` in every profile, and `Local Extension Settings/` (where wallet extensions like MetaMask and Phantom keep their vaults).
 - Firefox: `cookies.sqlite`, `logins.json`, `key4.db` in every profile.
 
-A browser that isn't installed, or whose signature can't be read, has no rule.
+Rules for browsers that aren't installed simply never match anything. Spotlight opening these files is refused quietly.
 
 ### 4. Keychain files
 
-The shell tools can't read or write anything under `~/Library/Keychains` (e.g. copying `login.keychain-db`). Keychain access through Apple's Security framework is not affected: it goes through `securityd`, which isn't on the list.
+`~/Library/Keychains` (e.g. `login.keychain-db`, which a stealer copies and decrypts with your login password, often phished through a fake dialog).
 
-### 5. SSH keys & cloud credentials
+macOS already limits what an app gets from the keychain: each saved password lists the apps allowed to read it, and asking for another app's password brings up macOS's own prompt. What macOS doesn't stop is copying the file itself. With your login password, often phished through a fake dialog, a copy decrypts offline and the per-app check never runs.
 
-The shell tools can't read or write:
+Apps that use the keychain open this file themselves, and logging showed that the way they open it can't be told apart from a copy: Chrome, Notion, Slack, Conductor's helper and `cat` all open it read-only and close it unchanged, with no memory mapping or locks. So the rule is about who opens it:
 
-- `~/.ssh/id_rsa`, `id_ecdsa`, `id_ed25519`, `id_dsa`, `id_ecdsa_sk`, `id_ed25519_sk`
-- `~/.aws/credentials`, `~/.aws/sso/cache/`
-- `~/.config/gcloud/`, `~/.azure/`
-- `~/.kube/config`, `~/.docker/config.json`
-- `~/.netrc`, `~/.git-credentials`, `~/.config/gh/hosts.yml`, `~/.config/hub`
-- `~/.npmrc`, `~/.pypirc`
+- **Named Apple programs:** Time Machine, `securityd`, `secd`, `security`, Keychain Access, and the Apple programs seen in the logs (`networkserviceproxy`, `sharingd`, `accountsd`, a Safari helper, AddressBook sync, the Weather widget). Each was checked for ways to load outside code.
+- **Any real third-party app:** signed by a developer (not Apple), notarized by Apple, inside an app bundle, and not an interpreter (`node`, `python`, `ruby`, `java`, `perl`, `php`, `bun`, `deno`). The extension checks notarization from the signature on disk and remembers it per code hash. The app's location isn't checked: Chrome sometimes runs from a temporary copy of itself in `/private/var/folders`.
+- **Everything else asks:** shell tools (`cp`, `cat`, `ditto`, …), unsigned or ad-hoc programs, interpreters, Apple's script runners, install scripts, and programs started with a code-injection option.
 
-`ssh`, `git`, `aws`, `gcloud`, `kubectl`, `docker`, `gh`, `npm` and other tools that read their own credentials are not on the list, so they work normally.
+`security` prints a stored password without a prompt when the keychain item trusts it; `gh` stores its token that way. So `security find-generic-password`/`find-internet-password` with `-w` or `-g`, and `security dump-keychain`, are refused (asked) unless started by `gh`, `git-credential-osxkeychain` or Docker's credential helper, which fetch their own tokens, or by Claude Code for its own `Claude Code-credentials` entry.
 
-### 6. Crypto wallets
+What stays open:
 
-The shell tools can't read or write: Exodus, Atomic, Ledger Live, Electrum (`~/Library/Application Support/Electrum` and `~/.electrum`), `Bitcoin/wallets`, Guarda, Coinomi.
+- a stealer that is itself a notarized app with a real developer signature (AMOS has shipped such builds);
+- an app that loads plugins: a malicious VS Code extension runs inside VS Code;
+- copies of the keychain outside this folder, e.g. in Time Machine backups (readable with Full Disk Access);
+- you approving a stealer when asked, or typing your password into a fake dialog that isn't AppleScript.
 
-### 7. Shell & git config
+### 5. SSH keys
 
-Writes only. Only editors may change:
+`~/.ssh/id_rsa`, `id_ecdsa`, `id_ed25519`, `id_dsa`, `id_ecdsa_sk`, `id_ed25519_sk`.
+
+Allowed: Time Machine, and Apple's `ssh`, `ssh-add` and `ssh-agent`, matched as "Apple platform binary + signing ID". They can't be replaced (sealed system volume) or made to run other code (hardened runtime, no library loading). `ssh-keygen` is left out: it can load any library (`ssh-keygen -D evil.dylib`). `git` over SSH works because git runs `ssh`. `scp` and `sftp` also run `ssh` to log in, but they can't read a key file in order to send it. GUI git clients and IDEs with their own SSH implementation (Tower, Fork, JetBrains) need approval.
+
+### 6. Cloud credentials
+
+`~/.aws/credentials`, `~/.aws/sso/cache/`, `~/.config/gcloud/`, `~/.azure/`.
+
+Allowed: Time Machine only. `aws` and `gcloud` are Python programs (or Homebrew builds), and terraform, pulumi and the SDKs are many different programs, so each is approved by the user.
+
+### 7. Containers
+
+`~/.kube/config`, `~/.docker/config.json`.
+
+Allowed: Time Machine and Docker (team `9BNSXJN65R`, which signs Docker Desktop and its `docker` CLI). `kubectl`, helm, k9s and Lens need approval.
+
+### 8. Git & package registries
+
+`~/.netrc`, `~/.git-credentials`, `~/.config/gh/hosts.yml`, `~/.config/hub`, `~/.npmrc`, `~/.pypirc`.
+
+Allowed: Time Machine, the Command Line Tools `git` (signing ID `com.apple.git`, team `59GAB85EFG`), which reads `~/.git-credentials` and `~/.netrc`, and `gh` (GitHub's build, team `VEKTX9H2N7`, or Homebrew's, by path: `/opt/homebrew` is locked by protection 11). `npm` (which runs as `node`) and `twine` need approval.
+
+`gh` hands out access by design, so these commands are refused (asked): `gh auth token`, `gh auth status --show-token`, `gh ssh-key add`, `gh gpg-key add`, `gh extension install`.
+
+nvm's check of `~/.npmrc` from your shell is refused quietly (see [Quiet refusals](#quiet-refusals)).
+
+### 9. Crypto wallets
+
+Exodus, Atomic, Ledger Live, Electrum (`~/Library/Application Support/Electrum` and `~/.electrum`), `Bitcoin/wallets`, Guarda, Coinomi.
+
+Allowed: Time Machine only. The wallet apps themselves are not built in yet (their team IDs need collecting), so each asks for approval on first launch. Spotlight is refused quietly.
+
+### 10. Shell & git config
+
+Writes only. Every write gets a question, whichever program makes it, editors included:
 
 `~/.zshenv`, `.zprofile`, `.zshrc`, `.zlogin`, `.zlogout`, `.bashrc`, `.bash_profile`, `.profile`, `~/.config/fish/config.fish`, `~/.gitconfig`, `~/.config/git/config`, `~/.ssh/config`, `~/.ssh/authorized_keys`, `~/.ssh/rc`, `~/.curlrc`, `~/.config/pip/pip.conf`.
 
-Editors are:
+An allowlist of editors doesn't hold: a script can make any editor write for it (`open -n --env ELECTRON_RUN_AS_NODE=1 -a "Visual Studio Code" --args -e "…"`, `vim -es`, `git config --global`). "Always allow" isn't offered here for the same reason; "Allow until it quits" in the question is.
 
-- VS Code, Cursor, Zed, Sublime Text, BBEdit, Nova and Windsurf, by team ID, when installed;
-- Apple's `vim`, `nano` and TextEdit;
-- the Command Line Tools `git`, so `git config --global` works.
+### 11. Toolchain
 
-Other apps can be added with "Always allow".
+Writes only. A setup script that changes Homebrew or pyenv runs its code every time you use them.
 
-### 8. Toolchain shims
+Locked:
 
-Writes only, to:
+- Homebrew: everything under `/opt/homebrew` (on Intel Macs `/usr/local/Homebrew`, `/usr/local/Cellar`, `/usr/local/bin`), including brew's own code, taps and every installed program; and the settings files brew reads at start, `~/.homebrew/brew.env`, `/opt/homebrew/etc/homebrew/brew.env` and `/etc/homebrew/brew.env`.
+- pyenv: `~/.pyenv/libexec/`, `bin/`, `plugins/`, `shims/`, and the interpreters `~/.pyenv/versions/*/bin/python*`.
 
-- `~/.pyenv/libexec/` and `~/.pyenv/bin/`
-- `/opt/homebrew/Cellar/pyenv/*/libexec/` and `/usr/local/Cellar/pyenv/*/libexec/`, when pyenv is installed with Homebrew.
+Every write there asks, except from processes started by an approved command. Those are marked the same way as install scripts, and everything they start inherits the mark.
 
-Two rules apply: the shell tools can't write there, and install scripts can't write there. This covers a setup script doing `cp implant …/libexec/pyenv` or `cat > …`, and a postinstall script that rewrites the file.
+**Approved `brew` commands:** `update`, `upgrade`, `install <name>`, `reinstall`, `uninstall`, `cleanup`, `autoremove`, `link`, `unlink`. Yikes marks only a direct start of `/opt/homebrew/bin/brew` (which is locked) with one of these, and only when:
 
-Writers outside these two rules are allowed. That is what keeps `brew upgrade pyenv` (Homebrew's Ruby) and `pyenv update` (git) working. Reads are never blocked, because pyenv runs these scripts on every `python` call, including from install scripts.
+- no argument is a tap formula (`user/tap/name`), a file path or a URL;
+- every `HOMEBREW_*` variable is on a harmless list (`HOMEBREW_NO_ANALYTICS`, `HOMEBREW_NO_AUTO_UPDATE`, `HOMEBREW_NO_ENV_HINTS`, …). Others change where brew gets its code (`HOMEBREW_RUBY_PATH`, `HOMEBREW_API_DOMAIN`, `HOMEBREW_BOTTLE_DOMAIN`, `HOMEBREW_BREW_GIT_REMOTE`).
+
+Not approved, so writes ask: `brew ruby`, `brew sh`, `brew irb`, `brew debugger` (they run any code with brew's Ruby), `brew tap`, `brew bundle exec`.
+
+Brew itself blocks the other ways to inject code: it runs with `bash -p` (ignores `BASH_ENV`), clears the environment except a short list and `HOMEBREW_*` (dropping `RUBYOPT`, `DYLD_*`), resets `PATH`, and checks downloads against Homebrew's signed API.
+
+**Approved `pyenv` commands:** `install`, `uninstall`, `rehash`, `update`. Not approved: `pyenv exec` and the shims, i.e. every `python` you run, so a Python program can't rewrite the interpreter.
+
+**Open:**
+
+- A same-user process can attach a debugger to brew's Ruby (not hardened) while `brew upgrade` runs and make it run code. Silent with developer mode on (`DevToolsSecurity -enable`), an admin prompt otherwise. Endpoint Security reports attaches (`AUTH_GET_TASK`), so this can be closed later.
+- Code in formulas runs inside approved brew: Homebrew's maintainers are trusted.
+- Python's `site-packages`: a `.pth` or `sitecustomize.py` file there runs on every Python start, and pip writes them.
+- Reads are never blocked: these programs run on every `brew`, `pyenv` and `python` call.
 
 ---
 
@@ -207,7 +264,7 @@ Writers outside these two rules are allowed. That is what keeps `brew upgrade py
 
 ### Alert
 
-When something is refused, a floating panel shows:
+When something is refused without a question (see [When something is blocked](#when-something-is-blocked)), a floating panel shows:
 
 - a headline, e.g. "Yikes stopped zsh from reading .npmrc" or "Yikes stopped sh from running";
 - the protection;
@@ -220,18 +277,42 @@ When something is refused, a floating panel shows:
 
 Repeated blocks of the same program under the same protection are merged into one alert ("Blocked N times in a row"). Further alerts queue behind the current one. Only events from after the app started produce alerts; older log lines show up in history only.
 
+### When something is blocked
+
+Yikes asks before refusing. The program is paused (`SIGSTOP`) and the request is let through; the question has no time limit, and the program stays paused until you answer. Deny kills it (`SIGKILL`): it already has the file open, so killing it is the only way to stop it from reading.
+
+The program is refused at once only for [quiet refusals](#quiet-refusals) and programs you chose "Deny forever" for.
+
+Details:
+
+- **Pausing.** The extension sends `SIGSTOP` before it lets the request through. The call completes in the kernel, and the process stops before it runs any of its own code again. Allow sends `SIGCONT`. Before signalling later, the extension checks the process's start time, so a reused pid is never hit.
+- **Everything is paused the same way**, Apple's own background services included. Pausing one that's on no list can freeze whatever depends on it until you answer.
+- **Shells notice a paused child.** A command started from an interactive terminal shows as "suspended" while paused. After Allow it continues in the background.
+- **The question** shows the program (its macOS icon: the app's, or the "exec" icon for command-line tools), the app it came from ("node from Conductor"), a "Not signed" chip for programs without a developer or Apple signature, the file or command, and what's at stake (the path's `risk`). Four answers:
+  - **Deny** (esc): the paused program is quit.
+  - **Deny forever** (⌘esc): refused this time and from now on without asking, for this program and protection. Apple's tools are matched by signing ID, apps by team, everything else by path. Stricter, so no Touch ID; removing it from the protection page asks for Touch ID.
+  - **Allow once** (↩): Touch ID; lets this process through that protection until it quits.
+  - **Allow forever** (⌘↩): Touch ID; adds the program to "Always allow". Shown only where "Always allow" is offered.
+- **One question per process.** Further blocks from a process that is already being asked about, under the same protection, wait for the same answer.
+- **Who gets asked.** The Yikes app of the user who runs the process; for processes run as root, the user at the screen. Several users logged in at once isn't supported. Yikes registers itself to start at login; if its app isn't connected, the extension starts it in that user's session and asks once it connects (waiting up to 30 seconds). If nobody can be asked, the paused program is killed, the block is logged, and the app shows it as an alert if it's running by then.
+- Blocks the user was asked about are logged as refused only if the answer was Deny or there was no answer. They don't produce a second alert.
+- [Quiet refusals](#quiet-refusals) are never asked about.
+
 ### "Always allow"
 
-- Shown only when the protection has an allowlist (browsers, shell & git config) and the program is developer-signed (has a team ID and isn't an Apple platform binary).
-- The app stores a matcher (team ID + signing ID) and adds it to that protection's allowlist.
+- Lets a program break one protection's rules. It is a user decision, stored apart from the rules: the extension checks it after a rule refuses something.
+- Offered for:
+  - developer-signed programs (a team ID and not an Apple platform binary), stored as team ID + signing ID;
+  - Homebrew programs (ad-hoc signed, under `/opt/homebrew/Cellar` or `/usr/local/Cellar`), stored as a path with the version folder as a wildcard (`/opt/homebrew/Cellar/kubernetes-cli/*/bin/kubectl`), so it survives upgrades.
+- When the program is an interpreter (`node`, `python`, `ruby`, `java`), the alert warns that every script it runs gets the same access.
 - Allowed apps are listed on the protection's page and can be removed there.
+- Never applies to install scripts or to processes started with a code-injection option (see [No allowances](#no-allowances)).
 
 It is never offered for:
 
 - Apple's tools: every script can run them, including a stealer;
-- unsigned programs: there's no identity to allow;
-- deny-list protections: they block specific tools and have no list to add to;
-- install scripts: every package can ship one.
+- other unsigned programs: there's no identity to allow;
+- install scripts: they run as `node` or `sh`, and every package can ship one.
 
 ### "Allow this process"
 
@@ -243,9 +324,11 @@ It is never offered for:
 
 | Action | Asks for |
 |---|---|
-| Turn protection on | Nothing |
-| Turn protection off | Touch ID or login password |
-| Always allow / Allow this process | Touch ID or login password |
+| Turn protection, or one protection, on | Nothing |
+| Turn protection, or one protection, off | Touch ID or login password |
+| Always allow / Allow this process / Allow in a question | Touch ID or login password |
+| Deny / Deny forever in a question | Nothing |
+| Stop always denying an app | Touch ID or login password |
 | Remove an allowed app | Nothing (it makes protection stricter) |
 
 This stops a script from switching Yikes off by clicking the menu.
@@ -254,32 +337,6 @@ This stops a script from switching Yikes off by clicking the menu.
 
 ## App
 
-### Menu bar
-
-- The icon shows a shield; it changes to a warning shield when there are blocks the user hasn't seen.
-- The menu shows the on/off switch, any unfinished setup steps, errors, and the last 25 blocks.
-
-### Main window
-
-- **Overview**: on/off, setup steps, last 20 blocks.
-- **One page per protection**:
-  - what the rule does and the program list (allowed in green, denied in red);
-  - protected files (first 10);
-  - apps the user allowed (allowlist protections only);
-  - "Simulate an attack";
-  - "Blocked programs": each program blocked under this protection, with signer, reason, last file, count and last time. It offers "Always allow" where allowed.
-
-### Simulate an attack
-
-Each protection has a harmless test the user can run from the app:
-
-| Protection | Test |
-|---|---|
-| Install lures | Runs `osascript` with a fake password dialog. Blocked means it never appears. |
-| Package install scripts | Runs `wc -c` on a protected file with `npm_lifecycle_event=postinstall` set. `wc` isn't a shell tool, so only this protection can stop it. |
-| Keychain, SSH keys & cloud credentials | `cat` of the first protected file that exists, output to `/dev/null`. |
-| Shell & git config, pyenv | `sh -c ': >> file'`: opens for appending, writes nothing. |
-| Browsers, crypto wallets | A `cat` command to copy and run in a terminal. macOS doesn't let Yikes itself look inside another app's folder in `~/Library/Application Support`. |
 
 ### Setup steps
 
@@ -291,51 +348,3 @@ The app checks, and walks the user through, four steps:
 4. The extension has Full Disk Access.
 
 ---
-
-## Extension internals
-
-### Endpoint Security clients
-
-| Client | Events | Scope |
-|---|---|---|
-| Files | open, create, rename, unlink, truncate, link, clone, exchangedata (all as permission requests) | Only events whose target is under a protected folder. When protection is off, nothing is delivered. |
-| Processes | fork, exit (notifications); exec (permission request) | Every process on the Mac. Checks exec rules and tracks install scripts. |
-
-- Both clients ignore the extension's own process.
-- Answers are never cached by the kernel, so rule changes and "Allow this process" take effect immediately.
-- An exec's arguments are only read when an exec rule could apply: the program is one of the Apple binaries the lure rules name, or the process is an install script. Environment variables are scanned for the `npm_` prefix without copying the rest.
-
-### Files on disk
-
-All in `/Library/Application Support/Yikes/`, owned by root:
-
-- `state.json`: protection on/off and the allowed apps per protection.
-- `native-events.jsonl`: one JSON line per block. Rotated to `native-events.jsonl.1` at 8 MB. The app tails this file.
-
-"Allow this process" entries and install-script marks are kept in memory only.
-
-### App ↔ extension
-
-- XPC over the mach service `HD5775RQJH.sh.yikes.Yikes.EndpointSecurity.xpc`.
-- The extension only accepts connections from `sh.yikes.Yikes` signed by team `HD5775RQJH`. The app only talks to `sh.yikes.Yikes.EndpointSecurity` from the same team.
-- Methods: get state, set on/off, allow app, remove app, allow process. Calls time out after 3 seconds.
-
----
-
-## Known false positives
-
-| What | Protection | Effect |
-|---|---|---|
-| nvm, loaded from `.zprofile`/`.zshrc`, checks `~/.npmrc` for a `prefix=` line using a shell redirect, so `zsh` opens the file | SSH keys & cloud credentials | An alert on every new login shell (two if nvm is loaded twice). nvm keeps working. |
-| `@toolbox-sdk/server` (Google's MCP Toolbox) runs `xattr -d com.apple.quarantine` on its binary every time it starts | Pasted install lures | An alert per start. The binary has no quarantine attribute, the launcher ignores the failure, and the server starts. |
-| An install script that runs `git` over SSH | Package install scripts | Reading the SSH key is refused, so the clone fails. |
-
-## Not covered
-
-- **Other programs reading credentials.** `node`, `python`, `ruby` and compiled binaries can read SSH keys, cloud credentials, keychain files and wallets, unless they were started by a package install script. Browser files are the exception: they have an allowlist.
-- **Tokens in environment variables** (`NPM_TOKEN`, `NODE_AUTH_TOKEN`, …) are handed to install scripts without any file read.
-- **Escaping the install-script mark.** An install script can get an unmarked process to do the work: a LaunchAgent, `open`, or `osascript` telling Terminal to run a command. Those processes are started by launchd or another app, not by the script.
-- **Other setup scripts.** `pip install`, `setup.sh` and `.vscode/tasks.json` get no special tracking. They are only limited by the shell-tools rules.
-- **Login persistence and AI agent / MCP config** (`~/Library/LaunchAgents`, `~/.claude/settings.json`, `~/.cursor/mcp.json`, …) are not protected.
-- **Other toolchains.** Only pyenv's scripts are protected. Within them, programs other than the shell tools and install scripts can still write.
-- **Other ways to remove quarantine.** The lure rules match command text. Removing the attribute through another program (e.g. Python) isn't caught.

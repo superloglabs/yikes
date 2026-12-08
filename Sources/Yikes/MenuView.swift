@@ -127,7 +127,8 @@ struct EventRow: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "hand.raised.fill").foregroundStyle(Color.red)
+            Image(systemName: event.allowed ? "checkmark.circle.fill" : "hand.raised.fill")
+                .foregroundStyle(event.allowed ? Color.green : Color.red)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.callout).lineLimit(2)
                 Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(2)
@@ -138,9 +139,10 @@ struct EventRow: View {
 
     var title: String {
         let file = (event.path as NSString).abbreviatingWithTildeInPath
+        let verb = event.allowed ? "Allowed" : "Blocked"
         switch event.kind {
-        case .fileBlocked: return "Blocked \(event.processName) → \(file)"
-        case .execBlocked: return "Blocked \(event.processName) \(event.args ?? "")"
+        case .fileBlocked: return "\(verb) \(event.processName) → \(file)"
+        case .execBlocked: return "\(verb) \(event.processName) \(event.args ?? "")"
         }
     }
 

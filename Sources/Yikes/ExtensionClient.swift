@@ -8,6 +8,15 @@ import YikesCore
 final class ExtensionClient: NSObject {
     private var tail: LogTail?
     private var connection: NSXPCConnection?
+    /// Whether the current connection is registered to answer the extension's questions.
+    private var registered = false
+    private let prompter = PromptReceiver()
+
+    /// Called on the main queue when the extension asks about a block. Call the reply once.
+    var onPrompt: ((PromptRequest, @escaping (Bool) -> Void) -> Void)? {
+        get { prompter.handler }
+        set { prompter.handler = newValue }
+    }
     private(set) var lastActivationMessage: String?
     /// Called on the main queue when activation finishes or needs the user.
     var onActivationChange: (() -> Void)?
@@ -84,11 +93,14 @@ final class ExtensionClient: NSObject {
         if connection == nil {
             let c = NSXPCConnection(machServiceName: YikesIDs.machServiceName, options: .privileged)
             c.remoteObjectInterface = NSXPCInterface(with: YikesControl.self)
+            c.exportedInterface = NSXPCInterface(with: YikesPrompter.self)
+            c.exportedObject = prompter
             c.setCodeSigningRequirement(YikesIDs.extensionRequirement)
-            c.invalidationHandler = { [weak self] in DispatchQueue.main.async { self?.connection = nil } }
-            c.interruptionHandler = { [weak self] in DispatchQueue.main.async { self?.connection = nil } }
+            c.invalidationHandler = { [weak self] in DispatchQueue.main.async { self?.connection = nil; self?.registered = false } }
+            c.interruptionHandler = { [weak self] in DispatchQueue.main.async { self?.connection = nil; self?.registered = false } }
             c.resume()
             connection = c
+            registered = false
         }
         return connection?.remoteObjectProxyWithErrorHandler(onError) as? YikesControl
     }
@@ -121,6 +133,26 @@ final class ExtensionClient: NSObject {
     func removeApp(_ m: ProcessMatcher, protectionID: String) async -> Bool {
         guard let data = try? JSONEncoder().encode(m) else { return false }
         return await call { p, done in p.removeApp(data, protectionID: protectionID, reply: done) }
+    }
+
+    func denyApp(_ m: ProcessMatcher, protectionID: String) async -> Bool {
+        guard let data = try? JSONEncoder().encode(m) else { return false }
+        return await call { p, done in p.denyApp(data, protectionID: protectionID, reply: done) }
+    }
+
+    func removeDeniedApp(_ m: ProcessMatcher, protectionID: String) async -> Bool {
+        guard let data = try? JSONEncoder().encode(m) else { return false }
+        return await call { p, done in p.removeDeniedApp(data, protectionID: protectionID, reply: done) }
+    }
+
+    func setProtection(_ id: String, enabled: Bool) async -> Bool {
+        await call { p, done in p.setProtection(id, enabled: enabled, reply: done) }
+    }
+
+    /// Tells the extension this app answers questions. Repeated after every reconnect.
+    func registerForPrompts() async {
+        guard !registered else { return }
+        if await call({ p, done in p.registerForPrompts(reply: done) }) { registered = true }
     }
 
     func allowProcess(pid: Int32, pidVersion: Int32, protectionID: String) async -> Bool {
@@ -158,24 +190,13 @@ final class ExtensionClient: NSObject {
     }
 }
 
-/// XPC can call both the reply and the error handler; resume a continuation only once.
-final class Once: @unchecked Sendable {
-    private let lock = NSLock()
-    private var done = false
-    func run(_ f: () -> Void) {
-        lock.lock()
-        let first = !done
-        done = true
-        lock.unlock()
-        if first { f() }
-    }
-}
 
 extension ExtensionClient: OSSystemExtensionRequestDelegate {
     func request(_ request: OSSystemExtensionRequest,
                  actionForReplacingExtension existing: OSSystemExtensionProperties,
                  withExtension ext: OSSystemExtensionProperties) -> OSSystemExtensionRequest.ReplacementAction {
-        .replace
+        // Called on every launch: only replace when this app carries a different build.
+        existing.bundleVersion == ext.bundleVersion ? .cancel : .replace
     }
 
     func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) {
@@ -190,7 +211,26 @@ extension ExtensionClient: OSSystemExtensionRequestDelegate {
     }
 
     func request(_ request: OSSystemExtensionRequest, didFailWithError error: Error) {
+        // The same build is already running: nothing to do.
+        if (error as NSError).domain == OSSystemExtensionErrorDomain,
+           (error as NSError).code == OSSystemExtensionError.requestCanceled.rawValue { return }
         lastActivationMessage = "macOS refused the extension: \(error.localizedDescription)"
         onActivationChange?()
+    }
+}
+
+/// Receives the extension's questions on the app's connection.
+final class PromptReceiver: NSObject, YikesPrompter, @unchecked Sendable {
+    var handler: ((PromptRequest, @escaping (Bool) -> Void) -> Void)?
+
+    func ask(_ request: Data, reply: @escaping (Bool) -> Void) {
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
+        guard let r = try? dec.decode(PromptRequest.self, from: request) else { reply(false); return }
+        let once = Once()
+        DispatchQueue.main.async {
+            guard let handler = self.handler else { once.run { reply(false) }; return }
+            handler(r) { allow in once.run { reply(allow) } }
+        }
     }
 }

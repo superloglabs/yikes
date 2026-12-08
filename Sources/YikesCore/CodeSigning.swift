@@ -53,20 +53,50 @@ public enum CodeSigning {
         )
     }
 
-    /// Team ID of an installed app, if present.
-    public static func teamID(ofApp path: String) -> String? {
-        guard FileManager.default.fileExists(atPath: path) else { return nil }
-        return info(at: path)?.teamID
+    /// Whether Apple notarized the program at `path`. Reads its signature from disk, so the
+    /// extension caches the answer per path and file change time.
+    public static func isNotarized(path: String) -> Bool {
+        var code: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(URL(fileURLWithPath: path) as CFURL, [], &code) == errSecSuccess, let code else { return false }
+        var req: SecRequirement?
+        guard SecRequirementCreateWithString("notarized" as CFString, [], &req) == errSecSuccess, let req else { return false }
+        return SecStaticCodeCheckValidity(code, [], req) == errSecSuccess
+    }
+
+    /// A program installed by Homebrew: `/opt/homebrew/Cellar/<formula>/<version>/…`. Only approved
+    /// brew commands can write there (toolchain protection), so its path identifies it.
+    public static func isHomebrewProgram(_ path: String) -> Bool {
+        homebrewPattern(path) != nil
+    }
+
+    /// The path with the version folder as a wildcard, so the match survives upgrades.
+    static func homebrewPattern(_ path: String) -> String? {
+        for cellar in ["/opt/homebrew/Cellar/", "/usr/local/Cellar/"] where path.hasPrefix(cellar) {
+            let parts = path.dropFirst(cellar.count).split(separator: "/", omittingEmptySubsequences: false)
+            guard parts.count >= 3 else { return nil }
+            return cellar + parts[0] + "/*/" + parts[2...].joined(separator: "/")
+        }
+        return nil
+    }
+
+    /// Matcher for always denying the program at `path`. Apple's tools by signing ID (so `zsh` is
+    /// denied wherever it runs from), apps by team, everything else by path. Denying more than
+    /// intended only makes Yikes stricter.
+    public static func denyMatcher(forProcessAt path: String, label: String) -> ProcessMatcher {
+        let info = info(at: path)
+        if let info, info.isPlatform, let sid = info.signingID { return .platform(sid, label) }
+        if let info, let team = info.teamID { return ProcessMatcher(label: label, teamID: team, signingID: info.signingID) }
+        return ProcessMatcher(label: label, binaryPath: homebrewPattern(path) ?? path)
     }
 
     /// Best matcher for allowing the process at `path`.
     public static func matcher(forProcessAt path: String, label: String) -> ProcessMatcher {
-        guard let info = info(at: path) else { return ProcessMatcher(label: label, binaryPath: path) }
-        if let team = info.teamID {
+        let info = info(at: path)
+        if let info, let team = info.teamID, !info.isPlatform {
             return ProcessMatcher(label: label, teamID: team, signingID: info.signingID)
         }
-        if info.isPlatform, let sid = info.signingID {
-            return .platform(sid, label)
+        if let pattern = homebrewPattern(path) {
+            return ProcessMatcher(label: label, binaryPath: pattern)
         }
         return ProcessMatcher(label: label, binaryPath: path)
     }
