@@ -1,7 +1,7 @@
 # Yikes rules
 #
-# Every rule Yikes has, in one place. design.md explains how the rules are applied; this file
-# lists them. The app and the extension are built from it: scripts/generate-rules.rb turns it
+# Every rule Yikes has, in one place. docs/design.md explains how the rules are applied; this
+# file lists them. The app and the extension are built from it: scripts/generate-rules.rb turns it
 # into Sources/YikesCore/RulesJSON.swift (run it after every change; a test checks they match).
 #
 # How to read it
@@ -19,7 +19,7 @@
 #   why:    why the protection exists. Shown to the user.
 #   access: read_write | write_only
 #   allow:  the only programs that may touch the paths. Everything else is refused, and the user
-#           is asked (see design.md, "When something is blocked").
+#           is asked (see docs/design.md, "When something is blocked").
 #   quiet:  refused without an alert or a question, only logged.
 #   exec_rules: checked when a program is about to start; a match is refused like a file access.
 
