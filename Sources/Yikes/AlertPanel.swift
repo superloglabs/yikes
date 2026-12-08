@@ -24,6 +24,16 @@ struct PromptInfo {
 /// shortcuts (esc, return) work while you stay in your app.
 final class KeyPanel: NSPanel {
     override var canBecomeKey: Bool { true }
+
+    /// SwiftUI resizes the panel to fit each new alert after it has been placed. Keep the center
+    /// where it was so the card grows around it instead of from a corner.
+    override func setFrame(_ frameRect: NSRect, display flag: Bool) {
+        var r = frameRect
+        if r.size != frame.size {
+            r.origin = NSPoint(x: frame.midX - r.width / 2, y: frame.midY - r.height / 2)
+        }
+        super.setFrame(r, display: flag)
+    }
 }
 
 /// Shows Yikes' own floating alert or question when something is blocked.
@@ -55,8 +65,11 @@ final class AlertPanel {
         guard let panel else { return }
         panel.setContentSize(panel.contentView?.fittingSize ?? NSSize(width: 460, height: 300))
         if let screen = NSScreen.main {
+            // Center the card, not the panel: the shadow room is deeper below the card than above.
             let f = screen.visibleFrame
-            panel.setFrameOrigin(NSPoint(x: f.midX - panel.frame.width / 2, y: f.midY - panel.frame.height / 2))
+            let pad = EdgeInsets.promptShadow
+            panel.setFrameOrigin(NSPoint(x: f.midX - panel.frame.width / 2 - (pad.leading - pad.trailing) / 2,
+                                         y: f.midY - panel.frame.height / 2 - (pad.bottom - pad.top) / 2))
         }
         panel.orderFrontRegardless()
         if model.alerts.first?.prompt != nil { panel.makeKey() }
