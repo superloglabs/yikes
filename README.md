@@ -118,6 +118,10 @@ The script checks that both profiles match your team, bundle IDs and Mac, and th
 
 The Yikes window lists these steps and opens the right System Settings page for each. To update, pull and run the build script again; macOS replaces the running extension with the new one.
 
+## License
+
+Yikes is released under the [MIT License](LICENSE).
+
 ---
 
 Yikes is brought to you by [Superlog](https://superlog.sh).
