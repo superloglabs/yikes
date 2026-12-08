@@ -8,7 +8,7 @@ Yikes is a free, open-source app that watches sensitive files on your Mac (keych
   <img src="docs/images/prompt.png" alt="Yikes asks whether node, started by an npm install script, may read your Chrome cookies" width="712">
 </p>
 
-[yikes.sh](https://yikes.sh) · [Rules](rules.yaml) · [Design](docs/design.md) · [Superlog](https://superlog.sh)
+[yikes.sh](https://yikes.sh) · [Rules](rules.yaml) · [Superlog](https://superlog.sh)
 
 ## Why
 
@@ -29,23 +29,9 @@ Yikes will show you a prompt allowing you to approve or deny this access.
 
 Leave your email at [yikes.sh](https://yikes.sh/#get) to get notified when a signed build of Yikes is available.
 
-## Build Yikes
-
-Yikes is in research preview. We are waiting for Apple to approve our access to Endpoint Security.
-
-In the meantime, leave us a star.
-
-If you're a member of the Apple Developer Program, you can build a copy of Yikes yourself. You need an Apple Development certificate and two development provisioning profiles (app: System Extension; extension: Endpoint Security). Xcode is not required.
-
-```sh
-APP_PROFILE=path/to/app.provisionprofile EXT_PROFILE=path/to/ext.provisionprofile scripts/build-dev.sh
-```
-
-This builds, signs and installs `/Applications/Yikes.app`. Open it, turn protection on, then allow the extension and give it Full Disk Access when asked.
-
 ## Rules
 
-Every rule Yikes enforces is in [`rules.yaml`](rules.yaml), with why it exists and what each protected file gives an attacker. [`docs/design.md`](docs/design.md) explains how the rules are applied.
+Every rule Yikes enforces is in [`rules.yaml`](rules.yaml), with why it exists and what each protected file gives an attacker.
 
 - Default deny: only the programs a rule lists may touch its files. Anything else asks you first; by default the program is paused until you answer.
 - Install scripts (npm, pnpm, yarn, bun) and programs started with a code-injection option (`ELECTRON_RUN_AS_NODE`, `NODE_OPTIONS=--require …`, `--inspect`, …) get no allowances at all.
@@ -55,27 +41,82 @@ Every rule Yikes enforces is in [`rules.yaml`](rules.yaml), with why it exists a
 
 To change the rules, edit `rules.yaml`, then run `scripts/generate-rules.rb`. It writes `Sources/YikesCore/RulesJSON.swift`, which the app and the extension are built from. `scripts/build-dev.sh` runs it too, and a test fails if the two differ.
 
-## Development
+## Build Yikes
 
-| Path | What it is |
-| --- | --- |
-| `Sources/Yikes` | The menu bar app |
-| `Sources/YikesExtension` | The Endpoint Security system extension |
-| `Sources/YikesCore` | Rule engine, policy and the XPC API, shared by both |
-| `Tests/YikesCoreTests` | Tests |
-| `scripts/` | Build and rule generation |
+Yikes is in research preview. We are waiting for Apple to approve our access to Endpoint Security, which is needed to ship a signed build.
 
-The extension runs two Endpoint Security clients: one for file events on protected paths only, and one for every fork, exec and exit, which tracks install scripts and approved commands and checks every program start.
+In the meantime, leave us a star.
 
-The app controls the extension over XPC. The extension only accepts connections from `sh.yikes.Yikes` signed by team HD5775RQJH. State and the event log live in `/Library/Application Support/Yikes/`, owned by root.
+If you're a member of the Apple Developer Program, you can build a copy of Yikes yourself. A development build runs only on Macs registered to your team.
 
-Tests (with only the Command Line Tools installed, the testing plugin path has to be passed):
+### 1. Requirements
+
+- macOS 15 or later
+- A paid [Apple Developer Program](https://developer.apple.com/programs/) membership
+- Command Line Tools with Swift 6 (`xcode-select --install`). Xcode is not required.
+
+### 2. Create a signing certificate
+
+Skip this if `security find-identity -v -p codesigning` already lists an `Apple Development` identity.
+
+1. Open Keychain Access → Keychain Access menu → Certificate Assistant → **Request a Certificate From a Certificate Authority**. Enter your email, choose **Saved to disk**, and save the `.certSigningRequest` file.
+2. In the [developer console](https://developer.apple.com/account/resources/certificates/list), go to **Certificates** → **+** → **Apple Development**, and upload the request.
+3. Download the certificate and double-click it to add it to your login keychain.
+
+### 3. Register your Mac
+
+1. Get your Mac's Provisioning UDID:
+
+   ```sh
+   system_profiler SPHardwareDataType | grep "Provisioning UDID"
+   ```
+
+2. In the developer console, go to **Devices** → **+**. Platform: **macOS**. Paste the UDID as the Device ID.
+
+### 4. Register the two App IDs
+
+Bundle IDs are unique across Apple, so use your own prefix. These steps use `com.example.Yikes`.
+
+1. **Identifiers** → **+** → **App IDs** → **App**.
+   - Bundle ID (explicit): `com.example.Yikes`
+   - Capabilities: turn on **System Extension**.
+2. **Identifiers** → **+** → **App IDs** → **App** again, for the extension.
+   - Bundle ID (explicit): `com.example.Yikes.EndpointSecurity` (the app's ID followed by `.EndpointSecurity`)
+   - Capabilities: turn on **Endpoint Security**.
+
+### 5. Create two development provisioning profiles
+
+1. **Profiles** → **+** → **macOS App Development**.
+2. Choose the app ID `com.example.Yikes`, your Apple Development certificate and your Mac. Name it (e.g. `Yikes Dev App`), generate it and download it.
+3. Repeat for `com.example.Yikes.EndpointSecurity` (e.g. `Yikes Dev Extension`).
+
+If you add a Mac or a certificate later, edit both profiles to include it and download them again.
+
+### 6. Point the code at your team
+
+Your Team ID is under **Membership details** in the developer console. Set your Team ID and bundle IDs in two places:
+
+- `Sources/YikesCore/ExtensionAPI.swift`: `teamID`, `appID` and `extensionID`. The extension only accepts connections from the app with this ID and team.
+- `scripts/build-dev.sh`: `APP_ID` and `EXT_ID`. The Team ID is passed as `TEAM_ID` below.
+
+### 7. Build and install
 
 ```sh
-swift test -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing
+TEAM_ID=YOURTEAMID \
+APP_PROFILE=~/Downloads/Yikes_Dev_App.provisionprofile \
+EXT_PROFILE=~/Downloads/Yikes_Dev_Extension.provisionprofile \
+scripts/build-dev.sh
 ```
 
-Debug helper: `YIKES_SNAPSHOT=out.png .build/debug/Yikes` renders the menu to a PNG.
+The script checks that both profiles match your team, bundle IDs and Mac, and that they carry the System Extension and Endpoint Security entitlements. It then generates the rules, builds both targets in release mode, signs them, and installs `/Applications/Yikes.app`. macOS only activates system extensions from `/Applications`. If you have more than one Apple Development certificate, pick one with `SIGN_ID="Apple Development: Name (ID)"`.
+
+### 8. First launch
+
+1. Open Yikes from `/Applications`. It runs in the menu bar.
+2. Turn protection on. macOS asks to allow the extension: go to System Settings → General → Login Items & Extensions → **Endpoint Security Extensions** and turn on Yikes.
+3. Go to System Settings → Privacy & Security → **Full Disk Access** and turn on **Yikes Endpoint Security**.
+
+The Yikes window lists these steps and opens the right System Settings page for each. To update, pull and run the build script again; macOS replaces the running extension with the new one.
 
 ---
 
