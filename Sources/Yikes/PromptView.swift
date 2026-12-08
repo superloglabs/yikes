@@ -172,6 +172,12 @@ extension View {
     }
 }
 
+extension EdgeInsets {
+    /// Transparent space around the card so its shadow isn't cut off by the panel's edges.
+    /// The large shadow fades out about 44pt from the card and is offset 18pt down.
+    static let promptShadow = EdgeInsets(top: 32, leading: 48, bottom: 64, trailing: 48)
+}
+
 /// An app bundle, found from an executable inside it.
 struct AppRef {
     let path: String

@@ -17,10 +17,10 @@ enum Snapshot {
             alert.prompt = nil
             alert.count = 3
             root = AnyView(PromptView(model: model, alert: alert, prompt: nil)
-                .padding(32).background(Color(red: 0.925, green: 0.925, blue: 0.933)))
+                .padding(.promptShadow).background(Color(red: 0.925, green: 0.925, blue: 0.933)))
         } else if detailID == "prompt" {
             root = AnyView(PromptView(model: model, alert: samplePrompt(), prompt: PromptInfo(reply: { _ in }))
-                .padding(32).background(Color(red: 0.925, green: 0.925, blue: 0.933)))
+                .padding(.promptShadow).background(Color(red: 0.925, green: 0.925, blue: 0.933)))
         } else if detailID == "window" {
             root = AnyView(MainWindow(model: model).frame(width: 1000, height: 700))
         } else if let id = detailID, let p = model.protection(id) {
@@ -29,7 +29,7 @@ enum Snapshot {
             root = AnyView(MenuView(model: model))
         }
         let host = NSHostingView(rootView: root.background(Color(nsColor: .windowBackgroundColor)))
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: detailID == nil ? 380 : (detailID == "prompt" || detailID == "alert" ? 620 : 760), height: 1100),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: detailID == nil ? 380 : (detailID == "prompt" || detailID == "alert" ? 652 : 760), height: 1100),
                               styleMask: detailID == "window" ? [.titled, .fullSizeContentView] : [.borderless], backing: .buffered, defer: false)
         window.contentView = host
         window.orderFront(nil)

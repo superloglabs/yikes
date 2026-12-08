@@ -37,7 +37,7 @@ final class AlertPanel {
     func show() {
         guard let model else { return }
         if panel == nil {
-            let p = KeyPanel(contentRect: NSRect(x: 0, y: 0, width: 620, height: 400),
+            let p = KeyPanel(contentRect: NSRect(x: 0, y: 0, width: 652, height: 400),
                              styleMask: [.borderless, .nonactivatingPanel],
                              backing: .buffered, defer: false)
             // The card draws its own rounded corners and shadow.
@@ -74,7 +74,6 @@ struct AlertView: View {
                 PromptView(model: model, alert: alert, prompt: alert.prompt)
             }
         }
-        // Room for the card's shadow inside the transparent panel.
-        .padding(32)
+        .padding(.promptShadow)
     }
 }
