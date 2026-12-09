@@ -197,8 +197,18 @@ public enum Decider {
                 // The listed parents get no pass when they are install scripts or were started
                 // with a code-injection option.
                 let trusted = caller.marks.script == nil && caller.marks.injection == nil
+                // A listed parent that ran this through `sh -c "<this program> …"` counts as the
+                // parent: macOS's sh and bash hand over in place, so the caller is the shell.
+                // Only when the shell's whole command starts with this program, so a shell the
+                // parent started for something else (Claude Code's Bash tool) doesn't count.
+                let targetName = (target.path as NSString).lastPathComponent
+                let viaShell: ProcessFacts? = caller.marks.launcher.flatMap { l in
+                    l.commandProgram == targetName ? ProcessFacts(signing: l.signing, path: l.path) : nil
+                }
                 if trusted, r.unless.contains(where: { e in
-                    Evaluator.matches(e.parent, caller, policy: policy) && (e.condition?.matches(ctx!) ?? true)
+                    (Evaluator.matches(e.parent, caller, policy: policy)
+                        || viaShell.map { Evaluator.matches(e.parent, $0, policy: policy) } == true)
+                        && (e.condition?.matches(ctx!) ?? true)
                 }) { continue }
                 var reason = r.message
                 if let s = target.marks.script { reason += ". Started by \(s.description)." }

@@ -502,11 +502,12 @@ func handleExec(_ c: OpaquePointer, _ m: UnsafePointer<es_message_t>) {
 
     // Marks of the new program: from its environment and arguments, plus what it inherits.
     let callerMarks = marks(m, proc)
-    let newMarks = ProcessMarks.forExec(policy: snap.policy, env: environment(m, envNames), args: args,
+    var newMarks = ProcessMarks.forExec(policy: snap.policy, env: environment(m, envNames), args: args,
                                         programPath: execScript(m) ?? targetPath, inherited: callerMarks)
-    let target = ProcessFacts(signing: signing(tproc), path: targetPath, marks: newMarks, isNotarized: notarizationCheck(tproc))
     let caller = ProcessFacts(signing: signing(proc), path: filePath(proc.executable), marks: callerMarks,
                               isNotarized: notarizationCheck(proc))
+    newMarks.launcher = ProcessMarks.launcher(target: signing(tproc), args: args, caller: caller)
+    let target = ProcessFacts(signing: signing(tproc), path: targetPath, marks: newMarks, isNotarized: notarizationCheck(tproc))
 
     let decision = snap.enabled
         ? Decider.exec(policy: snap.policy, target: target, caller: caller,

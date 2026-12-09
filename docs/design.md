@@ -180,6 +180,8 @@ Apps that use the keychain open this file themselves, and logging showed that th
 
 `security` prints a stored password without a prompt when the keychain item trusts it; `gh` stores its token that way. So `security find-generic-password`/`find-internet-password` with `-w` or `-g`, and `security dump-keychain`, are refused (asked) unless started by `gh`, `git-credential-osxkeychain` or Docker's credential helper, which fetch their own tokens, or by Claude Code for its own `Claude Code-credentials` entry.
 
+Claude Code runs it as `sh -c "security find-generic-password …"`. macOS's `sh` hands over to `bash` in place and `bash` runs the command in place, so the program that starts `security` is `bash`. When a shell is started with `-c`, Yikes keeps who started it and the command; an exemption counts for the shell's starter only when the whole command begins with the blocked program. Shells Claude Code starts for its Bash tool begin with its own wrapper (`source …`), so commands the agent runs don't get the exemption. Forks of the shell don't carry it either.
+
 What stays open:
 
 - a stealer that is itself a notarized app with a real developer signature (AMOS has shipped such builds);

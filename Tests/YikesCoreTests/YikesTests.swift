@@ -443,6 +443,43 @@ func marks(_ env: [String], _ args: [String], program: String, inherited: Proces
     #expect(t.count == 0)
 }
 
+@Test func claudeCodeReadsItsTokenThroughSh() {
+    let sec = ProcessFacts(signing: apple("com.apple.security"), path: "/usr/bin/security")
+    let claude = ProcessFacts(signing: dev("Q6L2SF6YDW", "com.anthropic.claude-code"), path: "/Users/dev/.local/share/claude/versions/2.1.340")
+    let shSig = apple("com.apple.sh"), bashSig = apple("com.apple.bash")
+    let read = ["security", "find-generic-password", "-a", "dev", "-w", "-s", "Claude Code-credentials"]
+
+    // claude → sh -c "security …" → bash (in place) → security (in place).
+    func chain(_ starter: ProcessFacts, _ command: String) -> ProcessFacts {
+        let shArgs = ["sh", "-c", command]
+        let sh = ProcessFacts(signing: shSig, path: "/bin/sh",
+                              marks: ProcessMarks(launcher: ProcessMarks.launcher(target: shSig, args: shArgs, caller: starter)))
+        return ProcessFacts(signing: bashSig, path: "/bin/bash",
+                            marks: ProcessMarks(launcher: ProcessMarks.launcher(target: bashSig, args: shArgs, caller: sh)))
+    }
+    let cmd = "security find-generic-password -a dev -w -s \"Claude Code-credentials\""
+    #expect(chain(claude, cmd).marks.launcher?.path == claude.path)
+    #expect(exec(sec, read, caller: chain(claude, cmd)).allow)
+    // Still only its own entries.
+    #expect(!exec(sec, ["security", "find-generic-password", "-w", "-s", "gh:github.com"], caller: chain(claude, cmd)).allow)
+    // A shell Claude Code started for something else: its Bash tool wraps every command.
+    #expect(!exec(sec, read, caller: chain(claude, "source /Users/dev/.claude/shell-snapshots/s.sh && eval '\(cmd)'")).allow)
+    // Someone else's shell.
+    #expect(!exec(sec, read, caller: chain(zsh, cmd)).allow)
+    // Claude Code started by an install script gets no pass.
+    #expect(!exec(sec, read, caller: chain(with(claude, ProcessMarks(script: postinstall)), cmd)).allow)
+    #expect(ProcessMarks.launcher(target: shSig, args: ["sh", "-lc", "x"], caller: claude)?.command == "x")
+    #expect(ProcessMarks.launcher(target: shSig, args: ["sh", "script.sh"], caller: claude) == nil)
+    #expect(ProcessMarks.launcher(target: apple("com.apple.cat"), args: ["cat", "-c", "x"], caller: claude) == nil)
+
+    // What the shell forks doesn't carry the launcher.
+    let t = ProcessTracker()
+    t.exec(pid: 10, newVersion: 1, marks: chain(claude, cmd).marks)
+    t.fork(parentPID: 10, parentVersion: 1, parentPPID: 1, childPID: 11, childVersion: 1)
+    #expect(t.marks(pid: 11, version: 1, ppid: 10).launcher == nil)
+    #expect(t.marks(pid: 12, version: 1, ppid: 10).launcher == nil)
+}
+
 @Test func trackerLooksPastUnrecordedForks() {
     // pyenv (300) approved; pyenv-rehash writes from `$( ( … ) )`: 301 forks 302, neither fork recorded yet.
     let parents: [Int32: Int32] = [302: 301, 301: 300, 300: 200, 200: 1]
