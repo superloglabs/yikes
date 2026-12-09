@@ -237,6 +237,26 @@ public struct NativeEventRecord: Codable, Sendable {
     /// The program macOS holds responsible for the process, usually the app it came from
     /// (Terminal, Conductor, VS Code).
     public var responsiblePath: String?
+    /// For exec blocks: the program that started the blocked one, as the rules saw it. Lets a
+    /// refused exemption (`unless: parent`) be checked from the log.
+    public var caller: CallerInfo?
+
+    public struct CallerInfo: Codable, Sendable {
+        public var path: String
+        public var signingID: String?
+        public var teamID: String?
+        public var isPlatform: Bool
+        /// Install script, approvals, code injection, as the rules saw them.
+        public var marks: String?
+
+        public init(_ facts: ProcessFacts) {
+            path = facts.path
+            signingID = facts.signing?.signingID
+            teamID = facts.signing?.teamID
+            isPlatform = facts.signing?.isPlatform ?? false
+            marks = facts.marks.isEmpty ? nil : facts.marks.summary
+        }
+    }
 
     public init(date: Date, kind: String, protectionID: String?, ruleIndex: Int?, path: String, processPath: String,
                 pid: Int32, pidVersion: Int32? = nil, isWrite: Bool? = nil, ppid: Int32, args: [String]?,

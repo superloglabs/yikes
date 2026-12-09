@@ -218,6 +218,12 @@ protections:
           - { apple: com.apple.AddressBookSourceSync, name: Contacts sync }
           - { apple: com.apple.weather.widget, name: Weather widget }
           - { apple: com.apple.iCloudHelper, name: iCloud helper }
+          - { apple: com.apple.identityservicesd, name: identityservicesd }   # iMessage, FaceTime
+          - { apple: com.apple.TelephonyUtilities, name: callservicesd }
+          - { apple: com.apple.ScopedBookmarkAgent, name: ScopedBookmarkAgent }
+          - { apple: com.apple.iCloudNotificationAgent, name: iCloud notifications }
+          - { apple: com.apple.security.XPCKeychainSandboxCheck, name: Keychain sandbox check }
+          - { apple: com.apple.assistantd, name: Siri }
           # Finds your signing certificate when you sign an app.
           - { apple: com.apple.security.codesign, name: codesign }
           - notarized_apps
@@ -274,7 +280,12 @@ protections:
       - paths:
           - { path: "~/.aws/credentials", risk: "Your AWS accounts" }
           - { path: "~/.aws/sso/cache/", risk: "Your AWS accounts, for the length of the SSO session" }
-          - { path: "~/.config/gcloud/", risk: "Your Google Cloud projects" }
+          # Only the files with tokens and keys. The rest (active_config, configurations/, logs/)
+          # names the account and project, and AI tools read it to find a Vertex AI setup.
+          - { path: "~/.config/gcloud/credentials.db", risk: "Your Google Cloud projects" }
+          - { path: "~/.config/gcloud/access_tokens.db", risk: "Your Google Cloud projects, for an hour" }
+          - { path: "~/.config/gcloud/application_default_credentials.json", risk: "Your Google Cloud projects, through every SDK" }
+          - { path: "~/.config/gcloud/legacy_credentials/", risk: "Your Google Cloud projects" }
           - { path: "~/.azure/", risk: "Your Azure subscriptions" }
         access: read_write
         allow: [time_machine]
@@ -287,7 +298,12 @@ protections:
           - { path: "~/.kube/config", risk: "Your Kubernetes clusters" }
           - { path: "~/.docker/config.json", risk: "Your container registry logins" }
         access: read_write
-        allow: [time_machine, { team: 9BNSXJN65R, name: Docker }]          # checked
+        allow:
+          - time_machine
+          - { team: 9BNSXJN65R, name: Docker }                              # checked
+          # Homebrew's docker CLI (unsigned); folders locked by toolchain. Only its own config.
+          - { path: "/opt/homebrew/Cellar/docker/*/bin/docker", name: docker, only_paths: ["~/.docker/config.json"] }
+          - { path: "/usr/local/Cellar/docker/*/bin/docker", name: docker, only_paths: ["~/.docker/config.json"] }
 
   - id: registries
     title: Git & package registries

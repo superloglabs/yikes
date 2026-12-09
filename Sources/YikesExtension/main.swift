@@ -336,6 +336,9 @@ func fileTargets(_ m: UnsafePointer<es_message_t>) -> (paths: [String], isWrite:
     switch m.pointee.event_type {
     case ES_EVENT_TYPE_AUTH_OPEN:
         let write = (ev.open.fflag & FWRITE) != 0
+        // Listing a protected folder (rg, ls, Finder) only shows file names; opening the files
+        // inside is still checked. Changes to the folder come as create, rename and unlink.
+        if !write, (ev.open.file.pointee.stat.st_mode & S_IFMT) == S_IFDIR { return ([], false) }
         return ([filePath(ev.open.file)], write)
     case ES_EVENT_TYPE_AUTH_CREATE:
         if ev.create.destination_type == ES_DESTINATION_TYPE_EXISTING_FILE {
@@ -411,7 +414,7 @@ func execArgs(_ m: UnsafePointer<es_message_t>) -> [String] {
 
 let store = Store()
 let log = EventLog()
-let tracker = ProcessTracker()
+let tracker = ProcessTracker(parentOf: { parent($0) })
 /// Environment names the exec handler reads, as bytes for a quick prefix check.
 let envNames = ProcessMarks.envNames(Policy.builtIn).map { Array($0.utf8) }
 /// File events for protected paths.
@@ -519,11 +522,12 @@ func handleExec(_ c: OpaquePointer, _ m: UnsafePointer<es_message_t>) {
 
     let pidVersion = audit_token_to_pidversion(proc.audit_token)
     let denied = store.deniesApp(protectionID: id, signing: target.signing ?? signing(tproc), processPath: targetPath)
-    let record = NativeEventRecord(date: Date(), kind: "execBlocked", protectionID: decision.protectionID,
+    var record = NativeEventRecord(date: Date(), kind: "execBlocked", protectionID: decision.protectionID,
                                    ruleIndex: nil, path: targetPath, processPath: targetPath, pid: pid,
                                    pidVersion: pidVersion, ppid: proc.ppid, args: args,
                                    lineage: lineage(from: proc.ppid), reason: denied ? "You chose to always deny this" : decision.reason,
                                    quiet: denied ? true : nil, responsiblePath: responsiblePath(m, proc))
+    record.caller = NativeEventRecord.CallerInfo(caller)
     refuse(c, m, record: record, key: ProcessKey(pid: pid, version: pidVersion, protectionID: id),
            uid: audit_token_to_euid(proc.audit_token), ask: !denied,
            beforeAllow: recordExec)

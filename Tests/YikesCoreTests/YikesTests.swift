@@ -443,6 +443,55 @@ func marks(_ env: [String], _ args: [String], program: String, inherited: Proces
     #expect(t.count == 0)
 }
 
+@Test func trackerLooksPastUnrecordedForks() {
+    // pyenv (300) approved; pyenv-rehash writes from `$( ( … ) )`: 301 forks 302, neither fork recorded yet.
+    let parents: [Int32: Int32] = [302: 301, 301: 300, 300: 200, 200: 1]
+    let t = ProcessTracker(parentOf: { parents[$0] ?? 0 })
+    t.exec(pid: 300, newVersion: 5, marks: ProcessMarks(approvals: ["approved_pyenv"], injection: "X", packageManager: true))
+    let m = t.marks(pid: 302, version: 1, ppid: 301, parentVersion: 1)
+    #expect(m.approvals == ["approved_pyenv"])
+    // What belongs to that one program start doesn't pass further down.
+    #expect(m.injection == nil && !m.packageManager)
+    // Nothing known up the chain.
+    #expect(ProcessTracker(parentOf: { parents[$0] ?? 0 }).marks(pid: 302, version: 1, ppid: 301).isEmpty)
+}
+
+@Test func blockRecordsCarryTheCaller() throws {
+    let claude = ProcessFacts(signing: dev("Q6L2SF6YDW", "com.anthropic.claude-code"), path: "/Users/dev/.local/bin/claude",
+                              marks: ProcessMarks(approvals: ["approved_brew"]))
+    var r = NativeEventRecord(date: Date(timeIntervalSince1970: 1_000), kind: "execBlocked", protectionID: "keychain",
+                              ruleIndex: nil, path: "/usr/bin/security", processPath: "/usr/bin/security", pid: 1, ppid: 2,
+                              args: ["security"], lineage: [], reason: "x")
+    r.caller = NativeEventRecord.CallerInfo(claude)
+    let back = try JSONDecoder().decode(NativeEventRecord.self, from: JSONEncoder().encode(r))
+    #expect(back.caller?.teamID == "Q6L2SF6YDW")
+    #expect(back.caller?.signingID == "com.anthropic.claude-code")
+    #expect(back.caller?.marks == "approvals: approved_brew")
+}
+
+@Test func narrowedCredentialPaths() {
+    let claude = ProcessFacts(signing: dev("Q6L2SF6YDW", "com.anthropic.claude-code"), path: "/Users/dev/.local/bin/claude")
+    #expect(file("/Users/dev/.config/gcloud/active_config", claude).allow)
+    #expect(file("/Users/dev/.config/gcloud/configurations/config_default", claude).allow)
+    #expect(!file("/Users/dev/.config/gcloud/application_default_credentials.json", claude).allow)
+    #expect(!file("/Users/dev/.config/gcloud/credentials.db", claude).allow)
+    #expect(!file("/Users/dev/.config/gcloud/legacy_credentials/dev@example.com/adc.json", claude).allow)
+    // Homebrew's docker reads its own config, nothing else.
+    let docker = ProcessFacts(signing: nil, path: "/opt/homebrew/Cellar/docker/29.4.1/bin/docker")
+    #expect(file("/Users/dev/.docker/config.json", docker).allow)
+    #expect(!file("/Users/dev/.kube/config", docker).allow)
+    #expect(!file("/Users/dev/.docker/config.json", ProcessFacts(signing: nil, path: "/tmp/docker")).allow)
+}
+
+@Test func appleKeychainServices() {
+    let kc = "/Users/dev/Library/Keychains/login.keychain-db"
+    for id in ["com.apple.identityservicesd", "com.apple.TelephonyUtilities", "com.apple.ScopedBookmarkAgent",
+               "com.apple.iCloudNotificationAgent", "com.apple.security.XPCKeychainSandboxCheck", "com.apple.assistantd"] {
+        #expect(file(kc, ProcessFacts(signing: apple(id), path: "/System/Library/x")).allow, "\(id)")
+    }
+    #expect(!file(kc, ProcessFacts(signing: apple("com.apple.cat"), path: "/bin/cat")).allow)
+}
+
 // MARK: Pieces
 
 @Test func packageManagerArgs() {

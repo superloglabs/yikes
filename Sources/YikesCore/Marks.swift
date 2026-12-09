@@ -66,6 +66,16 @@ public struct ProcessMarks: Hashable, Sendable {
 
     public var isEmpty: Bool { script == nil && approvals.isEmpty && injection == nil && !packageManager }
 
+    /// "script: the postinstall script of x (npm); approvals: approved_brew; injection: …", for logs.
+    public var summary: String {
+        var parts: [String] = []
+        if let script { parts.append("script: \(script.description)") }
+        if !approvals.isEmpty { parts.append("approvals: \(approvals.sorted().joined(separator: ", "))") }
+        if let injection { parts.append("injection: \(injection)") }
+        if packageManager { parts.append("package manager") }
+        return parts.joined(separator: "; ")
+    }
+
     /// Environment variable names (or prefixes ending in `_`) the extension must read at exec.
     public static func envNames(_ policy: Policy) -> [String] {
         var names = ["npm_"] + policy.general.injectionEnv + Array(policy.general.injectionEnvContains.keys)
@@ -178,19 +188,44 @@ public final class ProcessTracker: @unchecked Sendable {
 
     private let lock = NSLock()
     private var entries: [Int32: Entry] = [:]
+    /// Parent pid of a running process (0 if unknown). Used to look past forks whose fork event
+    /// hasn't been handled yet.
+    private let parentOf: @Sendable (Int32) -> Int32
 
-    public init() {}
+    public init(parentOf: @escaping @Sendable (Int32) -> Int32 = { _ in 0 }) {
+        self.parentOf = parentOf
+    }
 
-    /// The marks of process `pid`/`version`. Falls back to the parent: a fork can reach a file
-    /// event before its fork event has been handled, and children inherit the marks anyway.
-    /// `parentVersion`, when known, makes sure the parent isn't a reused pid.
+    /// How far up `marks` looks for a known ancestor.
+    static let maxAncestors = 16
+
+    /// The marks of process `pid`/`version`. Falls back to the nearest known ancestor: forks can
+    /// reach a file event before their fork events have been handled (pyenv-rehash writes from
+    /// `$( ( … ) )`, two forks deep, right away), and children inherit the marks anyway. Install
+    /// scripts and approvals pass down through every fork and exec, so the nearest known ancestor
+    /// has the right ones. `parentVersion`, when known, makes sure the parent isn't a reused pid.
     public func marks(pid: Int32, version: Int32, ppid: Int32, parentVersion: Int32? = nil) -> ProcessMarks {
-        lock.lock(); defer { lock.unlock() }
-        if let e = entries[pid], e.version == version { return e.marks }
+        lock.lock()
+        if let e = entries[pid], e.version == version { lock.unlock(); return e.marks }
         if ppid > 1, let e = entries[ppid], parentVersion == nil || e.version == parentVersion {
+            lock.unlock()
             var m = e.marks
             m.injection = nil
             return m
+        }
+        lock.unlock()
+        // Further up. Ancestors of a running process are running, so their pids aren't reused.
+        var p = ppid > 1 ? parentOf(ppid) : 0
+        for _ in 0..<Self.maxAncestors where p > 1 {
+            lock.lock()
+            let e = entries[p]
+            lock.unlock()
+            if let e {
+                // Only what always passes down; the rest belongs to that one program start.
+                return ProcessMarks(script: e.marks.script.map { s in var s = s; s.isPackageManager = false; return s },
+                                    approvals: e.marks.approvals)
+            }
+            p = parentOf(p)
         }
         return ProcessMarks()
     }

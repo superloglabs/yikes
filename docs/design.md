@@ -153,7 +153,7 @@ npm handles an unreadable config file by ignoring it, so public-registry install
 - A second Endpoint Security client receives fork, exit and exec events for every process on the Mac.
 - On exec, it reads only the environment variables that start with `npm_`, decides the mark for the new program, records it, and then answers. File events from the new program therefore already see the mark.
 - Processes are identified by pid plus pid version, so a reused pid isn't mistaken for an old process.
-- If a file event arrives from a fork that hasn't been recorded yet, the parent's mark is used. The parent's pid version is checked when macOS provides it.
+- If a file event arrives from a fork that hasn't been recorded yet, the parent's mark is used. The parent's pid version is checked when macOS provides it. If the parent isn't recorded either (`pyenv-rehash` writes from `$( ( … ) )`, two forks deep, right away), the nearest recorded ancestor's install-script mark and approvals are used: those pass down through every fork and exec anyway.
 - Entries are removed when the process exits.
 - Tracking runs even while protection is off, so processes started before it was switched on are still known.
 
@@ -174,7 +174,7 @@ macOS already limits what an app gets from the keychain: each saved password lis
 
 Apps that use the keychain open this file themselves, and logging showed that the way they open it can't be told apart from a copy: Chrome, Notion, Slack, Conductor's helper and `cat` all open it read-only and close it unchanged, with no memory mapping or locks. So the rule is about who opens it:
 
-- **Named Apple programs:** Time Machine, `securityd`, `secd`, `security`, Keychain Access, and the Apple programs seen in the logs (`networkserviceproxy`, `sharingd`, `accountsd`, a Safari helper, AddressBook sync, the Weather widget). Each was checked for ways to load outside code.
+- **Named Apple programs:** Time Machine, `securityd`, `secd`, `security`, Keychain Access, and the Apple programs seen in the logs (`networkserviceproxy`, `sharingd`, `accountsd`, a Safari helper, AddressBook sync, the Weather widget, `identityservicesd`, `callservicesd`, `ScopedBookmarkAgent`, the iCloud notification agent, `XPCKeychainSandboxCheck`, `assistantd`). Each was checked for ways to load outside code.
 - **Any real third-party app:** signed by a developer (not Apple), notarized by Apple, inside an app bundle, and not an interpreter (`node`, `python`, `ruby`, `java`, `perl`, `php`, `bun`, `deno`). The extension checks notarization from the signature on disk and remembers it per code hash. The app's location isn't checked: Chrome sometimes runs from a temporary copy of itself in `/private/var/folders`.
 - **Everything else asks:** shell tools (`cp`, `cat`, `ditto`, …), unsigned or ad-hoc programs, interpreters, Apple's script runners, install scripts, and programs started with a code-injection option.
 
@@ -195,7 +195,9 @@ Allowed: Time Machine, and Apple's `ssh`, `ssh-add` and `ssh-agent`, matched as 
 
 ### 6. Cloud credentials
 
-`~/.aws/credentials`, `~/.aws/sso/cache/`, `~/.config/gcloud/`, `~/.azure/`.
+`~/.aws/credentials`, `~/.aws/sso/cache/`, `~/.azure/`, and in `~/.config/gcloud/` the files with tokens and keys: `credentials.db`, `access_tokens.db`, `application_default_credentials.json`, `legacy_credentials/`. The rest of that folder (`active_config`, `configurations/`) names the account and project; AI tools read it to find a Vertex AI setup.
+
+Listing a protected folder (`rg`, `ls`, Finder) isn't refused: it shows only file names. Opening the files inside is.
 
 Allowed: Time Machine only. `aws` and `gcloud` are Python programs (or Homebrew builds), and terraform, pulumi and the SDKs are many different programs, so each is approved by the user.
 
@@ -203,7 +205,7 @@ Allowed: Time Machine only. `aws` and `gcloud` are Python programs (or Homebrew 
 
 `~/.kube/config`, `~/.docker/config.json`.
 
-Allowed: Time Machine and Docker (team `9BNSXJN65R`, which signs Docker Desktop and its `docker` CLI). `kubectl`, helm, k9s and Lens need approval.
+Allowed: Time Machine, Docker (team `9BNSXJN65R`, which signs Docker Desktop and its `docker` CLI), and Homebrew's `docker` for `~/.docker/config.json` only (by path: `/opt/homebrew` is locked by protection 11). `kubectl`, helm, k9s and Lens need approval.
 
 ### 8. Git & package registries
 

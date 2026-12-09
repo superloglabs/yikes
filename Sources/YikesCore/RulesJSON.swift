@@ -501,6 +501,30 @@ let rulesJSON = #"""
               "name": "iCloud helper"
             },
             {
+              "apple": "com.apple.identityservicesd",
+              "name": "identityservicesd"
+            },
+            {
+              "apple": "com.apple.TelephonyUtilities",
+              "name": "callservicesd"
+            },
+            {
+              "apple": "com.apple.ScopedBookmarkAgent",
+              "name": "ScopedBookmarkAgent"
+            },
+            {
+              "apple": "com.apple.iCloudNotificationAgent",
+              "name": "iCloud notifications"
+            },
+            {
+              "apple": "com.apple.security.XPCKeychainSandboxCheck",
+              "name": "Keychain sandbox check"
+            },
+            {
+              "apple": "com.apple.assistantd",
+              "name": "Siri"
+            },
+            {
               "apple": "com.apple.security.codesign",
               "name": "codesign"
             },
@@ -643,7 +667,19 @@ let rulesJSON = #"""
               "risk": "Your AWS accounts, for the length of the SSO session"
             },
             {
-              "path": "~/.config/gcloud/",
+              "path": "~/.config/gcloud/credentials.db",
+              "risk": "Your Google Cloud projects"
+            },
+            {
+              "path": "~/.config/gcloud/access_tokens.db",
+              "risk": "Your Google Cloud projects, for an hour"
+            },
+            {
+              "path": "~/.config/gcloud/application_default_credentials.json",
+              "risk": "Your Google Cloud projects, through every SDK"
+            },
+            {
+              "path": "~/.config/gcloud/legacy_credentials/",
               "risk": "Your Google Cloud projects"
             },
             {
@@ -680,6 +716,20 @@ let rulesJSON = #"""
             {
               "team": "9BNSXJN65R",
               "name": "Docker"
+            },
+            {
+              "path": "/opt/homebrew/Cellar/docker/*/bin/docker",
+              "name": "docker",
+              "only_paths": [
+                "~/.docker/config.json"
+              ]
+            },
+            {
+              "path": "/usr/local/Cellar/docker/*/bin/docker",
+              "name": "docker",
+              "only_paths": [
+                "~/.docker/config.json"
+              ]
             }
           ]
         }
