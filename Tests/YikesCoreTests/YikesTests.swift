@@ -110,6 +110,16 @@ func with(_ p: ProcessFacts, _ marks: ProcessMarks) -> ProcessFacts {
     #expect(index.matches("/Users/dev/.pyenv/versions/3.12.1/bin/black").isEmpty)
 }
 
+@Test func nanoNodeWalletIsAWallet() {
+    // The Nano node keeps its wallets in ~/Library/Nano/wallets.ldb; the ledger beside it isn't a secret.
+    let wallet = "/Users/dev/Library/Nano/wallets.ldb"
+    #expect(index.matches(wallet).first?.protectionID == "wallets")
+    #expect(index.matches("/Users/second/Library/Nano/wallets.ldb").first?.protectionID == "wallets")
+    #expect(index.matches("/Users/dev/Library/Nano/data.ldb").isEmpty)
+    let d = file(wallet, cat)
+    #expect(!d.allow && d.risk == "Your Nano node wallet")
+}
+
 // MARK: File decisions
 
 @Test func onlyListedProgramsReadCredentials() {
