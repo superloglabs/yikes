@@ -870,6 +870,10 @@ let rulesJSON = #"""
             {
               "path": "~/Library/Application Support/Coinomi/",
               "risk": "Your Coinomi wallet"
+            },
+            {
+              "path": "~/Library/Nano/wallets.ldb",
+              "risk": "Your Nano node wallet"
             }
           ],
           "access": "read_write",

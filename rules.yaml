@@ -355,6 +355,7 @@ protections:
           - { path: "~/Library/Application Support/Bitcoin/wallets/", risk: "Your Bitcoin Core wallet" }
           - { path: "~/Library/Application Support/Guarda/", risk: "Your Guarda wallet" }
           - { path: "~/Library/Application Support/Coinomi/", risk: "Your Coinomi wallet" }
+          - { path: "~/Library/Nano/wallets.ldb", risk: "Your Nano node wallet" }
         access: read_write
         allow: [time_machine]
         quiet: [spotlight]
